@@ -1,0 +1,17 @@
+.DS_Store
+.venv/
+node_modules/
+dist/
+__pycache__/
+*.tsbuildinfo
+.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.pytest_cache/
+*.log
+*.sqlite-journal
+*.backup-*
+_to_delete/
+.superpowers/
+Claude outputs/

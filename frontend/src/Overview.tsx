@@ -1,0 +1,115 @@
+import { useState } from 'react';
+import { AlertTriangle, CheckCircle2, Clock, Plus } from 'lucide-react';
+import { request, usePolling, type Overview as Data, type OverviewBot } from './api';
+import { ago, dateOf, fullDate, n, staleMinutes, StatusBadge } from './ui';
+
+const ranges = [{ hours: 1, label: '1 soat' }, { hours: 24, label: '24 soat' }, { hours: 168, label: '7 kun' }];
+
+type Alert = { tone: 'danger' | 'warn'; bot: OverviewBot; title: string; body: string };
+
+function alertsFor(bots: OverviewBot[]): Alert[] {
+  const list: Alert[] = [];
+  for (const bot of bots) {
+    if (bot.status === 'error') {
+      list.push({ tone: 'danger', bot, title: bot.name + ' — xato', body: bot.last_error || 'Telegram bilan aloqa yo‘q.' });
+    } else if (bot.status === 'running' && staleMinutes(bot.cursor_updated_at) > 5) {
+      list.push({ tone: 'warn', bot, title: bot.name + ' — yig‘ish to‘xtagan',
+        body: 'Kursor ' + ago(bot.cursor_updated_at) + ' yangilangan.' });
+    }
+    if (bot.gaps > 0) {
+      list.push({ tone: 'warn', bot, title: bot.name + ' — ' + bot.gaps + ' ta bo‘shliq',
+        body: 'Telegram qaytarib bera olmagan oraliqlar bor.' });
+    }
+  }
+  return list;
+}
+
+function buckets(data: Data, hours: number) {
+  const byDay = hours > 24;
+  const size = byDay ? 86400000 : 3600000;
+  const count = byDay ? Math.round(hours / 24) : hours;
+  const end = Math.floor(Date.now() / size) * size;
+  const slots = Array.from({ length: count }, (_, i) => ({ at: end - (count - 1 - i) * size, inn: 0, out: 0 }));
+  for (const row of data.activity) {
+    const at = Math.floor(dateOf(row.hour).getTime() / size) * size;
+    const slot = slots.find(item => item.at === at);
+    if (slot) { slot.inn += row.inn; slot.out += row.out; }
+  }
+  const max = Math.max(1, ...slots.map(slot => slot.inn + slot.out));
+  const label = (at: number) => byDay
+    ? fullDate(new Date(at))
+    : new Date(at).toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' });
+  return { slots, max, label, ticks: [slots[0], slots[Math.floor(slots.length / 2)], slots[slots.length - 1]].filter(Boolean) };
+}
+
+export function Overview({ apiKey, openBot, addBot }: { apiKey: string; openBot(id: string): void; addBot(): void }) {
+  const [hours, setHours] = useState(24);
+  const { data, error } = usePolling(signal => request<Data>(apiKey, '/overview?hours=' + hours, { signal }), [apiKey, hours], 5000);
+  const range = ranges.find(item => item.hours === hours)!.label;
+  const alerts = data ? alertsFor(data.bots) : [];
+  const chart = data && buckets(data, hours);
+  const failing = data ? data.bots.filter(bot => bot.status === 'error').length : 0;
+
+  return <div className="page">
+    <div className="page-head">
+      <div>
+        <h1>Umumiy ko‘rinish</h1>
+        {data && <p>{data.totals.bots} bot · {data.totals.running} tasi ishlayapti{failing ? ' · ' + failing + ' tasida xato' : ''}</p>}
+      </div>
+      <div className="head-actions">
+        <div role="group" aria-label="Vaqt oralig‘i" className="segmented">
+          {ranges.map(item => <button key={item.hours} aria-pressed={item.hours === hours} onClick={() => setHours(item.hours)}>{item.label}</button>)}
+        </div>
+        <button className="primary" onClick={addBot}><Plus size={16}/> Bot ulash</button>
+      </div>
+    </div>
+    {error && <p role="alert" className="error">{error}</p>}
+    {!data ? <p className="muted">Yuklanmoqda…</p> : <>
+      <div className="tiles">
+        <div className="tile"><span>Xabarlar, {range}</span><strong>{n(data.totals.messages)}</strong><small>barcha botlar bo‘yicha</small></div>
+        <div className="tile"><span>Faol foydalanuvchilar</span><strong>{n(data.totals.active_users)}</strong><small>{range} ichida yozganlar</small></div>
+        <div className="tile"><span>Ishlayotgan botlar</span><strong>{data.totals.running} / {data.totals.bots}</strong><small>{failing ? failing + ' tasida xato' : 'hammasi joyida'}</small></div>
+        <div className={'tile' + (data.totals.gaps ? ' bad' : '')}><span>Ma’lumot bo‘shliqlari</span><strong>{data.totals.gaps}</strong><small>{range} ichida</small></div>
+      </div>
+
+      <div className="split">
+        <section className="card grow">
+          <div className="card-head"><h2>Botlar holati</h2></div>
+          {data.bots.length ? <div className="scroll-x"><table className="grid-table">
+            <thead><tr><th scope="col" style={{ width: '30%' }}>Bot</th><th scope="col">Holat</th><th scope="col">Oxirgi yig‘ish</th><th scope="col">Xabarlar</th><th scope="col">Foydal.</th><th scope="col">Bo‘shliq</th></tr></thead>
+            <tbody>{data.bots.map(bot => <tr key={bot.id} className="clickable" onClick={() => openBot(bot.id)}>
+              <th scope="row"><button className="link-cell" onClick={() => openBot(bot.id)}>{bot.name}</button></th>
+              <td><StatusBadge status={bot.status}/></td>
+              <td className={'num' + (bot.status === 'running' && staleMinutes(bot.cursor_updated_at) > 5 ? ' warn-text' : ' muted')}>{ago(bot.cursor_updated_at)}</td>
+              <td className="num">{n(bot.messages)}</td>
+              <td className="num">{n(bot.users)}</td>
+              <td className={'num' + (bot.gaps ? ' bad-text' : '')}>{bot.gaps}</td>
+            </tr>)}</tbody>
+          </table></div> : <p className="muted pad">Hali bot ulanmagan.</p>}
+        </section>
+
+        <section className="card side">
+          <div className="card-head"><h2>Ogohlantirishlar</h2></div>
+          <div className="alerts">
+            {alerts.length ? alerts.map((alert, i) => <button key={i} className={'alert ' + alert.tone} onClick={() => openBot(alert.bot.id)}>
+              {alert.tone === 'danger' ? <AlertTriangle size={17}/> : <Clock size={17}/>}
+              <span><strong>{alert.title}</strong><span>{alert.body}</span></span>
+            </button>) : <p className="all-good"><CheckCircle2 size={17}/> Hammasi joyida</p>}
+          </div>
+        </section>
+      </div>
+
+      {chart && <section className="card">
+        <div className="card-head"><h2>Faollik</h2>
+          <div className="legend"><span><i className="in"/>Kiruvchi</span><span><i className="out"/>Chiquvchi</span></div></div>
+        <div className="bars" role="img" aria-label={'Xabarlar soni, ' + range}>
+          {chart.slots.map(slot => <div key={slot.at} title={chart.label(slot.at) + ': ' + slot.inn + ' kiruvchi, ' + slot.out + ' chiquvchi'}>
+            <i className="out" style={{ height: (slot.out / chart.max) * 100 + '%' }}/>
+            <i className="in" style={{ height: (slot.inn / chart.max) * 100 + '%' }}/>
+          </div>)}
+        </div>
+        <div className="ticks num">{chart.ticks.map(slot => <span key={slot.at}>{chart.label(slot.at)}</span>)}</div>
+      </section>}
+    </>}
+  </div>;
+}
