@@ -16,12 +16,13 @@ from datetime import datetime, timezone
 from telethon import errors, functions, types
 from telethon.extensions import BinaryReader
 
-from store import upsert_private
+from store import record_event, upsert_private
 
 log = logging.getLogger(__name__)
 SCOPE = "common"
 MAX_DELAY = 30.0
 FAILURES_BEFORE_ALERT = 3
+CURRENT_DELAY = {}  # bot_id -> seconds until the next getDifference, for the panel
 
 
 def save_private(conn, bot_id, message, contact=None, input_chat=None, sender=None):
@@ -124,6 +125,9 @@ async def pull_once(client, store, writer, bot_id):
                 store_update(conn, bot_id, message)
         for update in others:
             store_update(conn, bot_id, update)
+            if isinstance(update, types.UpdateBotStopped):
+                conn.execute("UPDATE users SET blocked_at = ? WHERE bot_id = ? AND user_id = ?",
+                             (update.date.isoformat() if update.stopped else None, bot_id, str(update.user_id)))
         if gap:
             conn.execute("""
                 INSERT INTO gaps (bot_id, scope, from_pts, to_pts, reason)
@@ -158,6 +162,7 @@ async def reconcile(client, store, writer, bot_id, rng=None, sleep=asyncio.sleep
             kind = await pull_once(client, store, writer, bot_id)
         except errors.FloodWaitError as exc:
             kind, flood = "error", exc.seconds
+            await writer.submit(lambda c: record_event(c, bot_id, "flood_wait", f"getDifference · {exc.seconds} s"))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -174,4 +179,5 @@ async def reconcile(client, store, writer, bot_id, rng=None, sleep=asyncio.sleep
                 await mark_bot(writer, bot_id, "running", None)
             failures = 0
         delay = next_delay(delay, kind)
+        CURRENT_DELAY[bot_id] = max(flood, delay)
         await sleep(max(flood, jitter(delay, rng)))

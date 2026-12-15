@@ -1,7 +1,7 @@
-import { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Clock, Plus } from 'lucide-react';
-import { request, usePolling, type Overview as Data, type OverviewBot } from './api';
-import { ago, dateOf, fullDate, n, staleMinutes, StatusBadge } from './ui';
+import { useState, type FormEvent } from 'react';
+import { AlertTriangle, CheckCircle2, Clock, Plus, Search } from 'lucide-react';
+import { request, usePolling, type BotRow, type Overview as Data, type OverviewBot } from './api';
+import { ago, dateOf, fullDate, Loading, n, SkeletonTiles, staleMinutes, StatusBadge } from './ui';
 
 const ranges = [{ hours: 1, label: '1 soat' }, { hours: 24, label: '24 soat' }, { hours: 168, label: '7 kun' }];
 
@@ -42,9 +42,22 @@ function buckets(data: Data, hours: number) {
   return { slots, max, label, ticks: [slots[0], slots[Math.floor(slots.length / 2)], slots[slots.length - 1]].filter(Boolean) };
 }
 
-export function Overview({ apiKey, openBot, addBot }: { apiKey: string; openBot(id: string): void; addBot(): void }) {
+export function seconds(value: number | null | undefined) {
+  return value == null ? '—' : value.toLocaleString('uz-UZ', { maximumFractionDigits: 1 }).replace('.', ',') + ' s';
+}
+
+type Props = {
+  apiKey: string; bots: BotRow[]; openBot(id: string): void; addBot(): void;
+  search(q: string): void; openInbox(): void;
+};
+
+export function Overview({ apiKey, bots, openBot, addBot, search, openInbox }: Props) {
   const [hours, setHours] = useState(24);
-  const { data, error } = usePolling(signal => request<Data>(apiKey, '/overview?hours=' + hours, { signal }), [apiKey, hours], 5000);
+  const [scope, setScope] = useState('');
+  const [query, setQuery] = useState('');
+  const path = '/overview?hours=' + hours + (scope ? '&bot=' + encodeURIComponent(scope) : '');
+  const { data, error } = usePolling(signal => request<Data>(apiKey, path, { signal }), [apiKey, path], 5000);
+  const find = (event: FormEvent) => { event.preventDefault(); if (query.trim()) search(query.trim()); };
   const range = ranges.find(item => item.hours === hours)!.label;
   const alerts = data ? alertsFor(data.bots) : [];
   const chart = data && buckets(data, hours);
@@ -54,21 +67,35 @@ export function Overview({ apiKey, openBot, addBot }: { apiKey: string; openBot(
     <div className="page-head">
       <div>
         <h1>Umumiy ko‘rinish</h1>
-        {data && <p>{data.totals.bots} bot · {data.totals.running} tasi ishlayapti{failing ? ' · ' + failing + ' tasida xato' : ''}</p>}
+        {data
+          ? <p>{data.totals.bots} bot · {data.totals.running} tasi ishlayapti{failing ? ' · ' + failing + ' tasida xato' : ''}</p>
+          : <p>Botlar holati yuklanmoqda…</p>}
       </div>
       <div className="head-actions">
-        <div role="group" aria-label="Vaqt oralig‘i" className="segmented">
-          {ranges.map(item => <button key={item.hours} aria-pressed={item.hours === hours} onClick={() => setHours(item.hours)}>{item.label}</button>)}
-        </div>
         <button className="primary" onClick={addBot}><Plus size={16}/> Bot ulash</button>
       </div>
     </div>
+    <div className="topbar">
+      <label className="select-wrap"><span className="sr-only">Qaysi botlar</span>
+        <select value={scope} onChange={e => setScope(e.target.value)}>
+          <option value="">Barcha botlar</option>{bots.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
+      <form className="search grow-search" role="search" onSubmit={find}><Search size={15}/>
+        <input aria-label="Foydalanuvchi qidirish" placeholder="Foydalanuvchi ismi, @username yoki ID…" value={query} onChange={e => setQuery(e.target.value)}/>
+        <kbd>Enter</kbd></form>
+      <div role="group" aria-label="Vaqt oralig‘i" className="segmented">
+        {ranges.map(item => <button key={item.hours} aria-pressed={item.hours === hours} onClick={() => setHours(item.hours)}>{item.label}</button>)}
+      </div>
+    </div>
     {error && <p role="alert" className="error">{error}</p>}
-    {!data ? <p className="muted">Yuklanmoqda…</p> : <>
+    {!data ? <><SkeletonTiles/><Loading/></> : <>
       <div className="tiles">
         <div className="tile"><span>Xabarlar, {range}</span><strong>{n(data.totals.messages)}</strong><small>barcha botlar bo‘yicha</small></div>
-        <div className="tile"><span>Faol foydalanuvchilar</span><strong>{n(data.totals.active_users)}</strong><small>{range} ichida yozganlar</small></div>
-        <div className="tile"><span>Ishlayotgan botlar</span><strong>{data.totals.running} / {data.totals.bots}</strong><small>{failing ? failing + ' tasida xato' : 'hammasi joyida'}</small></div>
+        <div className="tile"><span>Faol foydalanuvchilar</span><strong>{n(data.totals.active_users)}</strong><small>{n(data.totals.new_users)} tasi yangi</small></div>
+        <button className={'tile' + (data.totals.unanswered ? ' warn' : '')} onClick={openInbox}>
+          <span>Javobsiz suhbatlar</span><strong>{n(data.totals.unanswered)}</strong>
+          <small>{data.totals.unanswered ? 'ochish uchun bosing' : 'hammasiga javob berilgan'}</small></button>
+        <div className="tile"><span>Yig‘ish kechikishi, median</span><strong className="num">{seconds(data.totals.latency_median)}</strong>
+          <small>{data.totals.latency_p95 != null ? 'p95 · ' + seconds(data.totals.latency_p95) : range + ' ichida yangi xabar yo‘q'}</small></div>
         <div className={'tile' + (data.totals.gaps ? ' bad' : '')}><span>Ma’lumot bo‘shliqlari</span><strong>{data.totals.gaps}</strong><small>{range} ichida</small></div>
       </div>
 
@@ -76,11 +103,12 @@ export function Overview({ apiKey, openBot, addBot }: { apiKey: string; openBot(
         <section className="card grow">
           <div className="card-head"><h2>Botlar holati</h2></div>
           {data.bots.length ? <div className="scroll-x"><table className="grid-table">
-            <thead><tr><th scope="col" style={{ width: '30%' }}>Bot</th><th scope="col">Holat</th><th scope="col">Oxirgi yig‘ish</th><th scope="col">Xabarlar</th><th scope="col">Foydal.</th><th scope="col">Bo‘shliq</th></tr></thead>
+            <thead><tr><th scope="col" style={{ width: '30%' }}>Bot</th><th scope="col">Holat</th><th scope="col">Oxirgi yig‘ish</th><th scope="col">Kechikish</th><th scope="col">Xabarlar</th><th scope="col">Foydal.</th><th scope="col">Bo‘shliq</th></tr></thead>
             <tbody>{data.bots.map(bot => <tr key={bot.id} className="clickable" onClick={() => openBot(bot.id)}>
               <th scope="row"><button className="link-cell" onClick={() => openBot(bot.id)}>{bot.name}</button></th>
               <td><StatusBadge status={bot.status}/></td>
               <td className={'num' + (bot.status === 'running' && staleMinutes(bot.cursor_updated_at) > 5 ? ' warn-text' : ' muted')}>{ago(bot.cursor_updated_at)}</td>
+              <td className="num muted">{seconds(bot.latency_median)}</td>
               <td className="num">{n(bot.messages)}</td>
               <td className="num">{n(bot.users)}</td>
               <td className={'num' + (bot.gaps ? ' bad-text' : '')}>{bot.gaps}</td>

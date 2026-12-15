@@ -54,6 +54,11 @@ def upsert_private(conn, bot_id, user_id, user, access_hash, message, sender=Non
     upsert_message(conn, bot_id, user_id, message, "out" if message.out else "in", sender)
 
 
+def record_event(conn, bot_id, kind, detail=None):
+    """One line of a bot's connection log (connected, flood_wait, error ...)."""
+    conn.execute("INSERT INTO bot_events (bot_id, kind, detail) VALUES (?, ?, ?)", (bot_id, kind, detail))
+
+
 def connect(path, check_same_thread=True):
     conn = sqlite3.connect(path, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
@@ -106,6 +111,29 @@ class Store:
                 payload BLOB NOT NULL, received_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS updates_by_bot ON updates(bot_id, id);
+            CREATE TABLE IF NOT EXISTS campaigns (
+                id INTEGER PRIMARY KEY, bot_id TEXT NOT NULL, text TEXT NOT NULL, audience_json TEXT NOT NULL,
+                total INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS outbox (
+                id INTEGER PRIMARY KEY, bot_id TEXT NOT NULL, user_id TEXT NOT NULL, text TEXT NOT NULL,
+                campaign_id INTEGER, status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+                not_before REAL NOT NULL DEFAULT 0, error TEXT, message_id INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP, sent_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS outbox_queue ON outbox(bot_id, status, id);
+            CREATE INDEX IF NOT EXISTS outbox_campaign ON outbox(campaign_id, status);
+            CREATE TABLE IF NOT EXISTS tags (user_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (user_id, tag));
+            CREATE TABLE IF NOT EXISTS notes (user_id TEXT PRIMARY KEY, text TEXT NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS conversation_state (
+                bot_id TEXT NOT NULL, user_id TEXT NOT NULL, resolved_at TEXT, PRIMARY KEY (bot_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS bot_events (
+                id INTEGER PRIMARY KEY, bot_id TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT,
+                at TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS bot_events_by_bot ON bot_events(bot_id, id);
         """)
         with self.db:
             self.add_column("bots", "telegram_id", "TEXT")
@@ -117,6 +145,7 @@ class Store:
             self.add_column("messages", "sender", "TEXT")
             self.add_column("messages", "collected_at", "TEXT")
             self.add_column("messages", "media_json", "TEXT")
+            self.add_column("users", "blocked_at", "TEXT")
             self.add_column("updates", "payload_json", "TEXT")
             self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS bots_telegram_id ON bots(telegram_id)")
             self.db.execute("""

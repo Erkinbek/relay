@@ -95,3 +95,15 @@ async def test_group_messages_are_kept(store, writer):
     row = store.one("SELECT kind, payload_json FROM updates")
     assert row["kind"] == "Message" and '"chat_id": 5' in row["payload_json"]
     assert store.one("SELECT pts FROM cursors")["pts"] == 101
+
+
+async def test_bot_stopped_update_marks_user_blocked(store, writer):
+    from telethon.tl import types
+    from tests.tl import NOW
+
+    store.write(CURSOR)
+    store.write("INSERT INTO users (bot_id, user_id) VALUES ('b','7')")
+    d = diff([], pts=101)
+    d.other_updates = [types.UpdateBotStopped(user_id=7, date=NOW, stopped=True, qts=1)]
+    await pull_once(FakeClient([d]), store, writer, "b")
+    assert store.one("SELECT blocked_at FROM users WHERE user_id='7'")["blocked_at"]

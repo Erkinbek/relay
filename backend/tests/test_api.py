@@ -31,18 +31,19 @@ def connect_bot(db):
     backend.app.state.listeners.clients["b"] = FakeTelegram()
 
 
-def test_send_records_admin_sender(client, db):
+def test_send_goes_through_the_outbox(client, db, monkeypatch):
+    import app as backend
     connect_bot(db)
+    monkeypatch.setattr(backend, "SEND_WAIT", 0.05)
     r = client.post("/api/bots/b/send", json={"userId": "7", "text": "salom"}, headers=AUTH)
-    assert r.json() == {"ok": True, "messageId": "55"}
-    assert db.execute("SELECT sender FROM messages WHERE message_id='55'").fetchone()[0] == "admin"
+    assert r.status_code == 200 and r.json()["queued"] is True
+    assert db.execute("SELECT user_id, text, status FROM outbox").fetchone() == ("7", "salom", "queued")
 
 
-def test_delivered_send_is_ok_even_if_recording_fails(client, db):
-    connect_bot(db)
-    db.execute("DROP TABLE messages")
-    r = client.post("/api/bots/b/send", json={"userId": "7", "text": "salom"}, headers=AUTH)
-    assert r.status_code == 200 and r.json()["ok"] is True
+def test_send_needs_a_connected_bot(client, db):
+    db.execute("INSERT INTO bots (id, name, token_enc) VALUES ('b','n','x')")
+    db.execute("INSERT INTO users (bot_id, user_id, access_hash) VALUES ('b','7','1')")
+    assert client.post("/api/bots/b/send", json={"userId": "7", "text": "x"}, headers=AUTH).status_code == 409
 
 
 class MediaTelegram:

@@ -20,10 +20,12 @@ from telethon import functions
 from telethon.tl import types as tl
 from telethon.tl.types import InputPeerUser
 
+import broadcasts
 import history_restore
+import outbox
 import views
 from listeners import Listeners
-from store import Store, upsert_message
+from store import Store
 from writer import Writer
 
 BASE = Path(__file__).resolve().parent
@@ -283,43 +285,37 @@ async def media_file(bot_id: str, message_id: int, thumb: bool = False):
                     headers={"Cache-Control": "private, max-age=86400"})
 
 
+SEND_WAIT = 12
+
+
 @api.post("/bots/{bot_id}/send")
 async def send(bot_id: str, data: Outgoing):
+    """Queue the reply; the outbox worker sends it within Telegram's rate limit and awaits FloodWaits."""
     get_bot(bot_id)
     if not data.text.strip():
         raise HTTPException(400, "Xabarni kiriting")
     store = app.state.store
-    user = store.one("SELECT access_hash FROM users WHERE bot_id=? AND user_id=?", bot_id, data.userId)
-    if user is None:
+    if store.one("SELECT 1 FROM users WHERE bot_id=? AND user_id=?", bot_id, data.userId) is None:
         raise HTTPException(404, "Foydalanuvchi ushbu bot bazasida topilmadi")
     client = app.state.listeners.clients.get(bot_id)
     if not client or not client.is_connected():
         raise HTTPException(409, "Bot Telegram’ga ulanmagan")
+    with store.db:
+        outbox_id = store.db.execute("INSERT INTO outbox (bot_id, user_id, text) VALUES (?, ?, ?)",
+                                     (bot_id, data.userId, data.text)).lastrowid
+    future = outbox.waiter(outbox_id)
+    app.state.listeners.wake(bot_id)
     try:
-        user_id = int(data.userId)
-        peer = (
-            InputPeerUser(user_id, int(user["access_hash"]))
-            if user["access_hash"] is not None
-            else await client.get_input_entity(user_id)
-        )
-        message = await client.send_message(peer, data.text, parse_mode=None)
-    except FloodWaitError as exc:
-        raise HTTPException(429, f"{exc.seconds} soniyadan keyin qayta urinib ko‘ring",
-                            headers={"Retry-After": str(exc.seconds)}) from None
-    except (RPCError, ValueError, OSError) as exc:
-        raise HTTPException(502, f"Telegram xabarni yubormadi ({type(exc).__name__})") from None
-
-    # Telegram has delivered it. A failed record must not look like a failed send,
-    # or the admin sends it again and the user gets it twice.
-    try:
-        await app.state.writer.submit(
-            lambda conn: upsert_message(conn, bot_id, data.userId, message, "out", "admin"))
-    except Exception as exc:
-        log.warning("Sent message %s was not recorded (%s)", message.id, type(exc).__name__)
-    return {"ok": True, "messageId": str(message.id)}
+        message_id = await asyncio.wait_for(asyncio.shield(future), SEND_WAIT)
+    except asyncio.TimeoutError:
+        return {"ok": True, "queued": True, "outboxId": outbox_id}
+    except RuntimeError as exc:
+        raise HTTPException(502, f"Telegram xabarni yubormadi ({exc})") from None
+    return {"ok": True, "messageId": str(message_id)}
 
 
 api.include_router(views.router)
+api.include_router(broadcasts.router)
 app.include_router(api)
 
 if __name__ == "__main__":

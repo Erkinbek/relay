@@ -2,16 +2,22 @@ import { useEffect, useRef, useState } from 'react';
 
 export type Status = 'starting' | 'running' | 'stopped' | 'error';
 export type BotRow = { id: string; name: string; status: Status; last_error: string | null; telegram_id?: string | null };
-export type OverviewBot = BotRow & { users: number; messages: number; pts: number | null; cursor_updated_at: string | null; gaps: number };
+export type OverviewBot = BotRow & {
+  users: number; messages: number; pts: number | null; cursor_updated_at: string | null; gaps: number;
+  latency_median: number | null; latency_p95: number | null;
+};
 export type Overview = {
-  totals: { messages: number; active_users: number; gaps: number; bots: number; running: number };
+  totals: {
+    messages: number; active_users: number; new_users: number; gaps: number; bots: number; running: number;
+    latency_median: number | null; latency_p95: number | null; unanswered: number;
+  };
   bots: OverviewBot[];
   activity: { hour: string; inn: number; out: number }[];
 };
 export type Conversation = {
   bot_id: string; bot_name: string; user_id: string; username: string | null; first_name: string | null; last_name: string | null;
   preview: string | null; last_message_at: string; last_direction: 'in' | 'out' | null; last_sender: string | null;
-  last_media_json: string | null;
+  last_media_json: string | null; resolved_at: string | null; open: boolean;
 };
 export type Message = {
   id: number; user_id: string; message_id: string; text: string | null; received_at: string;
@@ -20,14 +26,32 @@ export type Message = {
 export type Profile = {
   user_id: string; username: string | null; first_name: string | null; last_name: string | null;
   messages: number; first_seen: string | null; last_seen: string | null;
-  bots: { bot_id: string; bot_name: string; messages: number }[];
+  bots: { bot_id: string; bot_name: string; messages: number; blocked: boolean }[];
+  tags: string[]; note: string; reply_seconds: number | null;
 };
+export type UserRow = {
+  user_id: string; username: string | null; first_name: string | null; last_name: string | null; blocked: boolean;
+  messages: number; first_seen: string | null; last_seen: string | null;
+  bots: { bot_id: string; bot_name: string; blocked: boolean }[]; tags: string[];
+};
+export type TagCount = { tag: string; users: number };
+export type Audience = { kind: 'all' | 'tag' | 'active' | 'users'; tag?: string; days?: number; user_ids?: string[] };
+export type Campaign = {
+  id: number; bot_id: string; bot_name: string; text: string; total: number; created_at: string; last_sent_at: string | null;
+  sent: number; failed: number; queued: number; cancelled_count: number; status: 'running' | 'done' | 'cancelled'; audience: Audience;
+};
+export type LogEntry = { id: number; kind: string; detail: string | null; at: string };
 export type RelayEvent = {
   source: 'message' | 'update' | 'gap'; id: number; bot_id: string; bot_name: string; kind: string; at: string;
   user_id: string | null; user_name: string | null; username: string | null; text: string | null;
   payload_json: string | null; message_id: string | null; media_type: string | null; media_json: string | null;
+  direction: 'in' | 'out' | null; latency: number | null;
 };
-export type Health = { status: Status; last_error: string | null; pts: number | null; cursor_updated_at: string | null; gaps: number };
+export type Health = {
+  status: Status; last_error: string | null; pts: number | null; cursor_updated_at: string | null; gaps: number; users: number;
+  flood_waits: number; last_flood_wait: string | null; interval: number | null; latency_median: number | null;
+  latency_p95: number | null; outbox_queued: number;
+};
 export type Gap = { id: number; scope: string; from_pts: number | null; to_pts: number | null; started_at: string; reason: string; recovered: number };
 
 export async function request<T>(key: string, path: string, options: RequestInit = {}): Promise<T> {

@@ -26,7 +26,8 @@ def seed(db):
 def test_overview_counts_last_24h_across_bots(client, db):
     seed(db)
     o = client.get("/api/overview", headers=AUTH).json()
-    assert o["totals"] == {"messages": 3, "active_users": 2, "gaps": 1, "bots": 2, "running": 1}
+    assert {k: o["totals"][k] for k in ("messages", "active_users", "gaps", "bots", "running")} == \
+        {"messages": 3, "active_users": 2, "gaps": 1, "bots": 2, "running": 1}
     a = next(b for b in o["bots"] if b["id"] == "a")
     assert (a["messages"], a["users"], a["pts"], a["gaps"]) == (3, 2, 500, 1)
     assert sum(h["inn"] + h["out"] for h in o["activity"]) == 3

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Search, X } from 'lucide-react';
 import { request, usePolling, type BotRow, type RelayEvent } from './api';
-import { dateOf, timeOf, dayLabel } from './ui';
+import { dateOf, timeOf, dayLabel, SkeletonRows, toast, useEscape } from './ui';
 import { previewOf, type Thread } from './Inbox';
+import { seconds } from './Overview';
 
 const kinds: Record<string, { label: string; tone: string }> = {
   message: { label: 'Xabar', tone: 'blue' },
@@ -30,12 +31,18 @@ type Props = { apiKey: string; bots: BotRow[]; openThread(thread: Thread): void 
 export function Events({ apiKey, bots, openThread }: Props) {
   const [bot, setBot] = useState('');
   const [kind, setKind] = useState('');
+  const [dir, setDir] = useState('');
+  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState('');
+  const [paused, setPaused] = useState(false);
+  useEffect(() => { const t = window.setTimeout(() => setQuery(search.trim()), 250); return () => window.clearTimeout(t); }, [search]);
   const [older, setOlder] = useState<RelayEvent[]>([]);
   const [selected, setSelected] = useState<RelayEvent | null>(null);
   const [copied, setCopied] = useState(false);
-  const params = new URLSearchParams({ ...(bot ? { bot } : {}), ...(kind ? { kind } : {}) }).toString();
-  const feed = usePolling(signal => request<RelayEvent[]>(apiKey, '/events?limit=100&' + params, { signal }), [apiKey, params], 4000);
+  const params = new URLSearchParams({ ...(bot ? { bot } : {}), ...(kind ? { kind } : {}), ...(dir ? { dir } : {}), ...(query ? { q: query } : {}) }).toString();
+  const feed = usePolling(signal => request<RelayEvent[]>(apiKey, '/events?limit=100&' + params, { signal }), [apiKey, params], paused ? 3600000 : 4000);
   useEffect(() => { setOlder([]); setSelected(null); }, [params]);
+  useEscape(Boolean(selected), () => setSelected(null));
 
   const rows = [...(feed.data ?? []), ...older.filter(o => !feed.data?.some(e => e.source === o.source && e.id === o.id))];
 
@@ -50,6 +57,7 @@ export function Events({ apiKey, bots, openThread }: Props) {
     if (!selected) return;
     await navigator.clipboard.writeText(detail(selected));
     setCopied(true);
+    toast('JSON nusxalandi');
     window.setTimeout(() => setCopied(false), 1500);
   }
 
@@ -67,7 +75,14 @@ export function Events({ apiKey, bots, openThread }: Props) {
             <option value="">Tur: hammasi</option>
             {Object.entries(kinds).map(([value, item]) => <option key={value} value={value}>{item.label}</option>)}
           </select></label>
-        <span className="live"><i/>Jonli</span>
+        <label className="select-wrap"><span className="sr-only">Yo‘nalish</span>
+          <select value={dir} onChange={e => setDir(e.target.value)}>
+            <option value="">Yo‘nalish: hammasi</option><option value="in">Kiruvchi</option><option value="out">Chiquvchi</option>
+          </select></label>
+        <label className="search grow-search"><Search size={15}/>
+          <input aria-label="Hodisalarni qidirish" placeholder="Matn, foydalanuvchi yoki ID" value={search} onChange={e => setSearch(e.target.value)}/></label>
+        <button className={'live' + (paused ? ' paused' : '')} aria-pressed={!paused} onClick={() => setPaused(!paused)}
+          title={paused ? 'Jonli yangilanishni yoqish' : 'Jonli yangilanishni to‘xtatish'}><i/>{paused ? 'To‘xtatilgan' : 'Jonli'}</button>
       </div>
       {feed.error && <p role="alert" className="error">{feed.error}</p>}
       <div className="card scroll-x">
@@ -87,7 +102,9 @@ export function Events({ apiKey, bots, openThread }: Props) {
             </tr>;
           })}</tbody>
         </table>
-        {feed.data && !rows.length && <p className="muted pad">Hali hodisa yo‘q.</p>}
+        {!feed.data && <SkeletonRows rows={9} avatar={false}/>}
+        {feed.data && !rows.length && <p className="muted pad">
+          {bot || kind || dir || query ? 'Bu filtrlarga mos hodisa yo‘q.' : 'Botlardan kelgan har bir update shu yerda ko‘rinadi.'}</p>}
       </div>
       {rows.length >= 100 && <button className="quiet" onClick={() => void loadOlder()}>Eskiroqlarini yuklash</button>}
     </div>
@@ -100,6 +117,9 @@ export function Events({ apiKey, bots, openThread }: Props) {
         <dt>Vaqt</dt><dd className="num">{dayLabel(dateOf(selected.at))}, {timeOf(dateOf(selected.at))}</dd>
         <dt>Manba</dt><dd>{selected.source === 'message' ? 'getDifference · xabar' : selected.source === 'gap' ? 'Bo‘shliq yozuvi' : 'getDifference · update'}</dd>
         {selected.message_id && <><dt>Xabar ID</dt><dd className="num">{selected.message_id}</dd></>}
+        {selected.user_id && <><dt>Yuborgan</dt><dd>{selected.direction === 'out' ? (selected.kind === 'admin_reply' ? 'Admin (Relay orqali)' : 'Bot') :
+          (selected.user_name || (selected.username ? '@' + selected.username : '')) + ' · ' + selected.user_id}</dd></>}
+        {selected.latency != null && <><dt>Yig‘ish kechikishi</dt><dd className="num">{seconds(selected.latency)}</dd></>}
       </dl>
       <pre className="json">{detail(selected)}</pre>
       <div className="drawer-actions">

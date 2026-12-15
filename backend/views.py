@@ -1,5 +1,10 @@
-"""Read-only views for the admin panel: across bots, not one bot at a time."""
+"""Read and small-write views for the admin panel: across bots, not one bot at a time."""
+import statistics
+
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+import message_sync
 
 router = APIRouter()
 
@@ -8,14 +13,42 @@ LAST_MESSAGE = """
     WHERE r.bot_id = u.bot_id AND r.user_id = u.user_id
     ORDER BY datetime(r.received_at) DESC, CAST(r.message_id AS INTEGER) DESC LIMIT 1
 """
+# A conversation needs an answer when the user wrote last, it is not marked resolved since,
+# and it is recent: a question left for weeks is history, not work.
+UNANSWERED_DAYS = 7
+OPEN = ("(cs.resolved_at IS NULL OR datetime(cs.resolved_at) < datetime(m.received_at))"
+        f" AND datetime(m.received_at) >= datetime('now', '-{UNANSWERED_DAYS} days')")
 
 
 def db(request):
     return request.app.state.store
 
 
+def latency(store, since, bot=None):
+    """Seconds from Telegram's send time to the moment Relay stored the message."""
+    rows = store.all("""
+        SELECT (julianday(collected_at) - julianday(received_at)) * 86400 AS s FROM messages
+        WHERE collected_at IS NOT NULL AND datetime(received_at) >= datetime('now', ?)
+          AND (? IS NULL OR bot_id = ?)
+    """, since, bot, bot)
+    values = sorted(r["s"] for r in rows if r["s"] is not None and 0 <= r["s"] <= 86400)
+    if not values:
+        return None, None
+    p95 = values[min(len(values) - 1, int(round(0.95 * (len(values) - 1))))]
+    return round(statistics.median(values), 1), round(p95, 1)
+
+
+def unanswered_count(store, bot=None):
+    return store.one(f"""
+        SELECT COUNT(*) AS n FROM users AS u
+        JOIN messages AS m ON m.id = ({LAST_MESSAGE})
+        LEFT JOIN conversation_state AS cs ON cs.bot_id = u.bot_id AND cs.user_id = u.user_id
+        WHERE m.direction = 'in' AND {OPEN} AND (? IS NULL OR u.bot_id = ?)
+    """, bot, bot)["n"]
+
+
 @router.get("/overview")
-async def overview(request: Request, hours: int = Query(24, ge=1, le=168)):
+async def overview(request: Request, hours: int = Query(24, ge=1, le=168), bot: str | None = None):
     store, since = db(request), f"-{hours} hours"
     bots = store.all("""
         SELECT b.id, b.name, b.status, b.last_error, b.telegram_id,
@@ -25,53 +58,141 @@ async def overview(request: Request, hours: int = Query(24, ge=1, le=168)):
                c.pts, c.updated_at AS cursor_updated_at,
                (SELECT COUNT(*) FROM gaps AS g WHERE g.bot_id = b.id) AS gaps
         FROM bots AS b LEFT JOIN cursors AS c ON c.bot_id = b.id AND c.scope = 'common'
+        WHERE (? IS NULL OR b.id = ?)
         ORDER BY b.created_at
-    """, since)
+    """, since, bot, bot)
     active = store.one("""
         SELECT COUNT(DISTINCT bot_id || ':' || user_id) AS n FROM messages
-        WHERE direction = 'in' AND datetime(received_at) >= datetime('now', ?)
-    """, since)["n"]
-    gaps = store.one("SELECT COUNT(*) AS n FROM gaps WHERE datetime(started_at) >= datetime('now', ?)",
-                     since)["n"]
+        WHERE direction = 'in' AND datetime(received_at) >= datetime('now', ?) AND (? IS NULL OR bot_id = ?)
+    """, since, bot, bot)["n"]
+    fresh = store.one("""
+        SELECT COUNT(*) AS n FROM users AS u WHERE (? IS NULL OR u.bot_id = ?) AND (
+            SELECT MIN(datetime(m.received_at)) FROM messages AS m WHERE m.bot_id = u.bot_id AND m.user_id = u.user_id
+        ) >= datetime('now', ?)
+    """, bot, bot, since)["n"]
+    gaps = store.one("""
+        SELECT COUNT(*) AS n FROM gaps WHERE datetime(started_at) >= datetime('now', ?) AND (? IS NULL OR bot_id = ?)
+    """, since, bot, bot)["n"]
     activity = store.all("""
         SELECT strftime('%Y-%m-%dT%H:00:00Z', received_at) AS hour,
                SUM(direction = 'in') AS inn, SUM(direction = 'out') AS out
-        FROM messages WHERE datetime(received_at) >= datetime('now', ?)
+        FROM messages WHERE datetime(received_at) >= datetime('now', ?) AND (? IS NULL OR bot_id = ?)
         GROUP BY hour ORDER BY hour
-    """, since)
+    """, since, bot, bot)
+    median, p95 = latency(store, since, bot)
+    for b in bots:
+        b["latency_median"], b["latency_p95"] = latency(store, since, b["id"])
     return {
         "totals": {
             "messages": sum(b["messages"] for b in bots),
             "active_users": active,
+            "new_users": fresh,
             "gaps": gaps,
             "bots": len(bots),
             "running": sum(b["status"] == "running" for b in bots),
+            "latency_median": median,
+            "latency_p95": p95,
+            "unanswered": unanswered_count(store, bot),
         },
         "bots": bots,
         "activity": activity,
     }
 
 
+@router.get("/counts")
+async def counts(request: Request):
+    return {"unanswered": unanswered_count(db(request))}
+
+
 @router.get("/conversations")
 async def conversations(request: Request, bot: str | None = None,
-                        filter: str = Query("all", pattern="^(all|unanswered)$"),
+                        filter: str = Query("all", pattern="^(all|unanswered|media)$"),
                         q: str | None = Query(None, max_length=100),
                         limit: int = Query(200, ge=1, le=500)):
     needle = f"%{q.strip().lower()}%" if q and q.strip() else None
-    return db(request).all(f"""
+    rows = db(request).all(f"""
         SELECT u.bot_id, b.name AS bot_name, u.user_id, u.username, u.first_name, u.last_name,
                COALESCE(NULLIF(substr(m.text, 1, 120), ''), m.media_type) AS preview,
                m.received_at AS last_message_at, m.direction AS last_direction, m.sender AS last_sender,
-               m.media_json AS last_media_json
+               m.media_json AS last_media_json, cs.resolved_at,
+               CASE WHEN m.direction = 'in' AND {OPEN} THEN 1 ELSE 0 END AS open
         FROM users AS u
         JOIN bots AS b ON b.id = u.bot_id
         JOIN messages AS m ON m.id = ({LAST_MESSAGE})
+        LEFT JOIN conversation_state AS cs ON cs.bot_id = u.bot_id AND cs.user_id = u.user_id
         WHERE (? IS NULL OR u.bot_id = ?)
-          AND (? = 'all' OR m.direction = 'in')
+          AND (? != 'unanswered' OR (m.direction = 'in' AND {OPEN}))
+          AND (? != 'media' OR m.media_type IS NOT NULL)
           AND (? IS NULL OR lower(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '') || ' '
                                   || COALESCE(u.username, '') || ' ' || u.user_id) LIKE ?)
         ORDER BY datetime(m.received_at) DESC LIMIT ?
-    """, bot, bot, filter, needle, needle, limit)
+    """, bot, bot, filter, filter, needle, needle, limit)
+    for row in rows:
+        row["open"] = bool(row["open"])
+    return rows
+
+
+class Resolve(BaseModel):
+    resolved: bool
+
+
+@router.post("/conversations/{bot_id}/{user_id}/resolve")
+async def resolve(request: Request, bot_id: str, user_id: str, data: Resolve):
+    db(request).write("""
+        INSERT INTO conversation_state (bot_id, user_id, resolved_at)
+        VALUES (?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END)
+        ON CONFLICT(bot_id, user_id) DO UPDATE SET resolved_at = excluded.resolved_at
+    """, bot_id, user_id, data.resolved)
+    return {"ok": True}
+
+
+@router.get("/users")
+async def users(request: Request, bot: str | None = None, q: str | None = Query(None, max_length=100),
+                tag: str | None = Query(None, max_length=32), blocked: bool | None = None,
+                limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)):
+    store = db(request)
+    where, params = ["1 = 1"], []
+    if bot:
+        where.append("u.bot_id = ?")
+        params.append(bot)
+    if tag:
+        where.append("u.user_id IN (SELECT user_id FROM tags WHERE tag = ?)")
+        params.append(tag)
+    if q and q.strip():
+        where.append("""lower(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '') || ' '
+                        || COALESCE(u.username, '') || ' ' || u.user_id) LIKE ?""")
+        params.append(f"%{q.strip().lower()}%")
+    people = f"""
+        SELECT u.user_id, MAX(u.username) AS username, MAX(u.first_name) AS first_name,
+               MAX(u.last_name) AS last_name, MIN(u.blocked_at IS NOT NULL) AS blocked
+        FROM users AS u WHERE {' AND '.join(where)} GROUP BY u.user_id
+        {'HAVING blocked = ?' if blocked is not None else ''}
+    """
+    if blocked is not None:
+        params.append(int(blocked))
+    total = store.one(f"SELECT COUNT(*) AS n FROM ({people})", *params)["n"]
+    rows = store.all(f"""
+        SELECT p.*,
+               (SELECT COUNT(*) FROM messages AS m WHERE m.user_id = p.user_id AND (? IS NULL OR m.bot_id = ?)) AS messages,
+               (SELECT MIN(datetime(m.received_at)) FROM messages AS m WHERE m.user_id = p.user_id) AS first_seen,
+               (SELECT MAX(datetime(m.received_at)) FROM messages AS m WHERE m.user_id = p.user_id) AS last_seen
+        FROM ({people}) AS p ORDER BY last_seen DESC NULLS LAST, p.user_id LIMIT ? OFFSET ?
+    """, bot, bot, *params, limit, offset)
+    ids = [r["user_id"] for r in rows]
+    marks = ",".join("?" * len(ids)) or "NULL"
+    bots, tags = {}, {}
+    for r in store.all(f"""
+        SELECT u.user_id, u.bot_id, b.name AS bot_name, u.blocked_at IS NOT NULL AS blocked
+        FROM users AS u JOIN bots AS b ON b.id = u.bot_id WHERE u.user_id IN ({marks}) ORDER BY b.name
+    """, *ids):
+        bots.setdefault(r["user_id"], []).append({"bot_id": r["bot_id"], "bot_name": r["bot_name"], "blocked": bool(r["blocked"])})
+    for r in store.all(f"SELECT user_id, tag FROM tags WHERE user_id IN ({marks}) ORDER BY tag", *ids):
+        tags.setdefault(r["user_id"], []).append(r["tag"])
+    for r in rows:
+        r["blocked"] = bool(r["blocked"])
+        r["bots"] = bots.get(r["user_id"], [])
+        r["tags"] = tags.get(r["user_id"], [])
+    return {"total": total, "users": rows}
 
 
 @router.get("/users/{user_id}")
@@ -89,16 +210,73 @@ async def user_profile(request: Request, user_id: str):
         FROM messages WHERE user_id = ?
     """, user_id)
     bots = store.all("""
-        SELECT u.bot_id, b.name AS bot_name,
+        SELECT u.bot_id, b.name AS bot_name, u.blocked_at IS NOT NULL AS blocked,
                (SELECT COUNT(*) FROM messages AS m WHERE m.bot_id = u.bot_id AND m.user_id = u.user_id) AS messages
         FROM users AS u JOIN bots AS b ON b.id = u.bot_id WHERE u.user_id = ? ORDER BY messages DESC
     """, user_id)
-    return {**dict(person), **dict(stats), "bots": bots}
+    for b in bots:
+        b["blocked"] = bool(b["blocked"])
+    note = store.one("SELECT text FROM notes WHERE user_id = ?", user_id)
+    tags = [r["tag"] for r in store.all("SELECT tag FROM tags WHERE user_id = ? ORDER BY tag", user_id)]
+    # Median time to the first reply that came within a day; slower answers are not "reply time".
+    waits = [r["s"] for r in store.all("""
+        SELECT (julianday(o.received_at) - julianday(i.received_at)) * 86400 AS s
+        FROM messages AS i JOIN messages AS o ON o.id = (
+            SELECT x.id FROM messages AS x WHERE x.bot_id = i.bot_id AND x.user_id = i.user_id AND x.direction = 'out'
+              AND datetime(x.received_at) >= datetime(i.received_at)
+            ORDER BY datetime(x.received_at), x.id LIMIT 1)
+        WHERE i.user_id = ? AND i.direction = 'in'
+    """, user_id) if r["s"] is not None and 0 <= r["s"] <= 86400]
+    replies = statistics.median(waits) if waits else None
+    return {**dict(person), **dict(stats), "bots": bots, "tags": tags, "note": note["text"] if note else "",
+            "reply_seconds": round(replies) if replies is not None else None}
+
+
+class Tags(BaseModel):
+    tags: list[str] = Field(max_length=20)
+
+
+@router.put("/users/{user_id}/tags")
+async def set_tags(request: Request, user_id: str, data: Tags):
+    clean = []
+    for tag in data.tags:
+        tag = " ".join(tag.split())[:32]
+        if tag and tag not in clean:
+            clean.append(tag)
+    store = db(request)
+    with store.db:
+        store.db.execute("DELETE FROM tags WHERE user_id = ?", (user_id,))
+        store.db.executemany("INSERT INTO tags (user_id, tag) VALUES (?, ?)", [(user_id, t) for t in clean])
+    return {"tags": sorted(clean)}
+
+
+@router.get("/tags")
+async def all_tags(request: Request):
+    return db(request).all("SELECT tag, COUNT(*) AS users FROM tags GROUP BY tag ORDER BY tag")
+
+
+class Note(BaseModel):
+    text: str = Field(max_length=2000)
+
+
+@router.put("/users/{user_id}/note")
+async def set_note(request: Request, user_id: str, data: Note):
+    store = db(request)
+    if data.text.strip():
+        store.write("""
+            INSERT INTO notes (user_id, text) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET text = excluded.text, updated_at = CURRENT_TIMESTAMP
+        """, user_id, data.text.strip())
+    else:
+        store.write("DELETE FROM notes WHERE user_id = ?", user_id)
+    return {"ok": True}
 
 
 @router.get("/events")
 async def events(request: Request, bot: str | None = None, kind: str | None = Query(None, max_length=64),
+                 dir: str | None = Query(None, pattern="^(in|out)$"), q: str | None = Query(None, max_length=100),
                  before: str | None = Query(None, max_length=32), limit: int = Query(100, ge=1, le=500)):
+    needle = f"%{q.strip().lower()}%" if q and q.strip() else None
     return db(request).all("""
         SELECT * FROM (
             SELECT 'message' AS source, m.id, m.bot_id, b.name AS bot_name,
@@ -107,33 +285,53 @@ async def events(request: Request, bot: str | None = None, kind: str | None = Qu
                    datetime(m.received_at) AS at, m.user_id,
                    TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')) AS user_name,
                    u.username, COALESCE(NULLIF(m.text, ''), m.media_type) AS text,
-                   NULL AS payload_json, m.message_id, m.media_type, m.media_json
+                   NULL AS payload_json, m.message_id, m.media_type, m.media_json, m.direction,
+                   CASE WHEN m.collected_at IS NOT NULL
+                        THEN round((julianday(m.collected_at) - julianday(m.received_at)) * 86400, 1) END AS latency
             FROM messages AS m JOIN bots AS b ON b.id = m.bot_id
             LEFT JOIN users AS u ON u.bot_id = m.bot_id AND u.user_id = m.user_id
             UNION ALL
             SELECT 'update', x.id, x.bot_id, b.name, x.kind, datetime(x.received_at), NULL, NULL, NULL,
-                   NULL, x.payload_json, NULL, NULL, NULL
+                   NULL, x.payload_json, NULL, NULL, NULL, NULL, NULL
             FROM updates AS x JOIN bots AS b ON b.id = x.bot_id
             -- Push-era copies of messages: the messages table already has them.
             WHERE x.kind NOT IN ('UpdateNewMessage', 'UpdateShortMessage')
             UNION ALL
             SELECT 'gap', g.id, g.bot_id, b.name, 'gap', datetime(g.started_at), NULL, NULL, NULL,
-                   'pts ' || g.from_pts || '–' || g.to_pts || ' · ' || g.reason, NULL, NULL, NULL, NULL
+                   'pts ' || g.from_pts || '–' || g.to_pts || ' · ' || g.reason, NULL, NULL, NULL, NULL, NULL, NULL
             FROM gaps AS g JOIN bots AS b ON b.id = g.bot_id
         )
         WHERE (? IS NULL OR bot_id = ?) AND (? IS NULL OR kind = ?) AND (? IS NULL OR at < ?)
+          AND (? IS NULL OR direction = ?)
+          AND (? IS NULL OR lower(COALESCE(text, '') || ' ' || COALESCE(user_name, '') || ' '
+                                  || COALESCE(username, '') || ' ' || COALESCE(user_id, '')) LIKE ?)
         ORDER BY at DESC, id DESC LIMIT ?
-    """, bot, bot, kind, kind, before, before, limit)
+    """, bot, bot, kind, kind, before, before, dir, dir, needle, needle, limit)
 
 
 @router.get("/bots/{bot_id}/health")
 async def health(request: Request, bot_id: str):
-    row = db(request).one("""
+    store = db(request)
+    row = store.one("""
         SELECT b.status, b.last_error, c.pts, c.updated_at AS cursor_updated_at,
-               (SELECT COUNT(*) FROM gaps AS g WHERE g.bot_id = b.id) AS gaps
+               (SELECT COUNT(*) FROM gaps AS g WHERE g.bot_id = b.id) AS gaps,
+               (SELECT COUNT(*) FROM users AS u WHERE u.bot_id = b.id) AS users,
+               (SELECT COUNT(*) FROM bot_events AS e WHERE e.bot_id = b.id AND e.kind = 'flood_wait'
+                  AND datetime(e.at) >= datetime('now', '-24 hours')) AS flood_waits,
+               (SELECT MAX(e.at) FROM bot_events AS e WHERE e.bot_id = b.id AND e.kind = 'flood_wait') AS last_flood_wait
         FROM bots AS b LEFT JOIN cursors AS c ON c.bot_id = b.id AND c.scope = 'common'
         WHERE b.id = ?
     """, bot_id)
     if not row:
         raise HTTPException(404, "Bot topilmadi")
-    return dict(row)
+    median, p95 = latency(store, "-24 hours", bot_id)
+    queued = store.one("SELECT COUNT(*) AS n FROM outbox WHERE bot_id = ? AND status = 'queued'", bot_id)["n"]
+    return {**dict(row), "interval": message_sync.CURRENT_DELAY.get(bot_id), "latency_median": median,
+            "latency_p95": p95, "outbox_queued": queued}
+
+
+@router.get("/bots/{bot_id}/log")
+async def bot_log(request: Request, bot_id: str, limit: int = Query(30, ge=1, le=200)):
+    return db(request).all("""
+        SELECT id, kind, detail, at FROM bot_events WHERE bot_id = ? ORDER BY id DESC LIMIT ?
+    """, bot_id, limit)

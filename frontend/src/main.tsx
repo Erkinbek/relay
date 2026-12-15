@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Activity, ArrowRight, Eye, EyeOff, LayoutGrid, LogOut, MessagesSquare, Plus, X } from 'lucide-react';
+import { Activity, ArrowRight, Eye, EyeOff, LayoutGrid, LogOut, MessagesSquare, Plus, Send, Users as UsersIcon, X } from 'lucide-react';
 import { request, usePolling, type BotRow } from './api';
 import { Overview } from './Overview';
 import { Inbox, type Thread } from './Inbox';
 import { Events } from './Events';
 import { BotPage } from './BotPage';
+import { Users } from './Users';
+import { SendPage, type Picked, type SendDraft } from './Send';
+import { statusLabel, toast, Toasts } from './ui';
+import '@fontsource/ibm-plex-sans/400.css';
+import '@fontsource/ibm-plex-sans/500.css';
+import '@fontsource/ibm-plex-sans/600.css';
+import '@fontsource/ibm-plex-mono/400.css';
+import '@fontsource/ibm-plex-mono/500.css';
 import './style.css';
 
-type Page = { name: 'overview' | 'inbox' | 'events' } | { name: 'bot'; id: string };
+type Page = { name: 'overview' | 'inbox' | 'events' | 'users' | 'send' } | { name: 'bot'; id: string };
 
 function Brand() {
   return <div className="brand"><i aria-hidden="true"><b/><b/><b/></i>Relay</div>;
@@ -59,6 +67,8 @@ function App() {
   const [apiKey, setApiKey] = useState(() => sessionStorage.getItem('adminKey') ?? '');
   const [page, setPage] = useState<Page>({ name: 'overview' });
   const [thread, setThread] = useState<Thread | null>(null);
+  const [draft, setDraft] = useState<SendDraft | null>(null);
+  const [userQuery, setUserQuery] = useState('');
   const [name, setName] = useState('');
   const [token, setToken] = useState('');
   const [addError, setAddError] = useState('');
@@ -66,6 +76,7 @@ function App() {
   const dialog = useRef<HTMLDialogElement>(null);
   const bots = usePolling(apiKey ? signal => request<BotRow[]>(apiKey, '/bots', { signal }) : null, [apiKey], 5000);
   const list = bots.data ?? [];
+  const counts = usePolling(apiKey ? signal => request<{ unanswered: number }>(apiKey, '/counts', { signal }) : null, [apiKey], 10000);
   const keyRejected = bots.error.includes('kaliti');
   useEffect(() => {
     if (keyRejected) { sessionStorage.removeItem('adminKey'); setApiKey(''); }
@@ -94,6 +105,7 @@ function App() {
       dialog.current?.close();
       bots.reload();
       setPage({ name: 'bot', id: added.id });
+      toast(added.name + ' ulandi');
     } catch (cause) {
       setAddError((cause as Error).message);
     } finally {
@@ -102,33 +114,47 @@ function App() {
   }
 
   const openThread = (next: Thread) => { setThread(next); setPage({ name: 'inbox' }); };
+  const compose = (bot: string, users: Picked[]) => { setDraft({ bot, users }); setPage({ name: 'send' }); };
+  const findUsers = (q: string) => { setUserQuery(q); setPage({ name: 'users' }); };
   const current = page.name === 'bot' ? list.find(bot => bot.id === page.id) : undefined;
+  // `short` — telefon ekranidagi pastki navigatsiya uchun.
   const nav = [
-    { key: 'overview', label: 'Umumiy ko‘rinish', Icon: LayoutGrid },
-    { key: 'inbox', label: 'Suhbatlar', Icon: MessagesSquare },
-    { key: 'events', label: 'Hodisalar', Icon: Activity },
+    { key: 'overview', label: 'Umumiy ko‘rinish', short: 'Umumiy', Icon: LayoutGrid },
+    { key: 'inbox', label: 'Suhbatlar', short: 'Suhbat', Icon: MessagesSquare },
+    { key: 'users', label: 'Foydalanuvchilar', short: 'Odamlar', Icon: UsersIcon },
+    { key: 'events', label: 'Hodisalar', short: 'Hodisa', Icon: Activity },
+    { key: 'send', label: 'Yuborish', short: 'Yuborish', Icon: Send },
   ] as const;
+  const unanswered = counts.data?.unanswered ?? 0;
 
   return <main className="shell">
     <aside className="sidebar">
       <div className="side-brand"><Brand/></div>
       <nav className="side-nav" aria-label="Asosiy">
-        {nav.map(({ key, label, Icon }) => <button key={key} aria-current={page.name === key ? 'page' : undefined}
-          onClick={() => setPage({ name: key })}><Icon size={18}/>{label}</button>)}
+        {nav.map(({ key, label, short, Icon }) => <button key={key} aria-current={page.name === key ? 'page' : undefined}
+          aria-label={label} onClick={() => setPage({ name: key })}><Icon size={18}/>
+          <span className="nav-full" aria-hidden="true">{label}</span><span className="nav-short" aria-hidden="true">{short}</span>
+          {key === 'inbox' && unanswered > 0 && <span className="badge" aria-label={unanswered + ' ta javobsiz'}>{unanswered > 99 ? '99+' : unanswered}</span>}</button>)}
       </nav>
       <div className="side-head"><h2>Botlar</h2><button className="icon" aria-label="Bot qo‘shish" onClick={openAdd}><Plus size={16}/></button></div>
       <div className="side-bots">
         {list.map(bot => <button key={bot.id} aria-current={page.name === 'bot' && page.id === bot.id ? 'page' : undefined}
+          title={bot.name + ' — ' + statusLabel[bot.status]} aria-label={bot.name + ', ' + statusLabel[bot.status]}
           onClick={() => setPage({ name: 'bot', id: bot.id })}><i className={'dot ' + bot.status}/><span>{bot.name}</span></button>)}
-        {bots.data && !list.length && <p className="side-empty">Hali bot qo‘shilmagan.</p>}
+        {bots.data && !list.length && <p className="side-empty">Hali bot qo‘shilmagan. Yuqoridagi + tugmasi orqali ulang.</p>}
       </div>
-      <button className="exit" onClick={logout}><LogOut size={16}/> Chiqish</button>
+      <div className="admin-block"><span className="avatar a2" aria-hidden="true">AT</span>
+        <span><strong>Admin</strong><small>Egasi</small></span>
+        <button className="icon" aria-label="Chiqish" title="Chiqish" onClick={logout}><LogOut size={16}/></button></div>
     </aside>
 
     <section className={'work' + (page.name === 'inbox' ? ' flush' : '')}>
       {bots.error && !bots.error.includes('kaliti') && <p role="alert" className="error banner">{bots.error}</p>}
-      {page.name === 'overview' && <Overview apiKey={apiKey} openBot={id => setPage({ name: 'bot', id })} addBot={openAdd}/>}
-      {page.name === 'inbox' && <Inbox apiKey={apiKey} bots={list} thread={thread} setThread={setThread}/>}
+      {page.name === 'overview' && <Overview apiKey={apiKey} bots={list} openBot={id => setPage({ name: 'bot', id })} addBot={openAdd}
+        search={findUsers} openInbox={() => setPage({ name: 'inbox' })}/>}
+      {page.name === 'users' && <Users apiKey={apiKey} bots={list} initialQuery={userQuery} openThread={openThread} compose={compose}/>}
+      {page.name === 'send' && <SendPage apiKey={apiKey} bots={list} draft={draft} clearDraft={() => setDraft(null)}/>}
+      {page.name === 'inbox' && <Inbox apiKey={apiKey} bots={list} thread={thread} setThread={setThread} changed={counts.reload}/>}
       {page.name === 'events' && <Events apiKey={apiKey} bots={list} openThread={openThread}/>}
       {page.name === 'bot' && (current
         ? <BotPage key={current.id} apiKey={apiKey} bot={current} changed={bots.reload}/>
@@ -145,6 +171,7 @@ function App() {
         <button className="primary" disabled={adding}>{adding ? 'Ulanmoqda…' : 'Botni ulash'} <ArrowRight size={16}/></button>
       </form>
     </dialog>
+    <Toasts/>
   </main>;
 }
 

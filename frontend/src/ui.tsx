@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react';
+import { AlertCircle, CheckCircle2 } from 'lucide-react';
 import type { Status } from './api';
 
 export const statusLabel: Record<Status, string> = {
@@ -66,3 +68,78 @@ export function StatusBadge({ status }: { status: Status }) {
 }
 
 export const n = (value: number | null | undefined) => (value ?? 0).toLocaleString('uz-UZ').replace(/,/g, ' ');
+
+/* ── Yuklanish skeletlari ──────────────────────────────────────
+   Matnli "Yuklanmoqda…" o'rniga kontent shaklidagi joy egallaydi,
+   shunda har yangilanishda sahifa sakramaydi. */
+
+export function SkeletonRows({ rows = 6, avatar = true }: { rows?: number; avatar?: boolean }) {
+  return <div aria-hidden="true">
+    {Array.from({ length: rows }, (_, i) => <div className="sk-row" key={i}>
+      {avatar && <span className="sk sk-avatar"/>}
+      <span className="sk-stack">
+        <span className={'sk sk-line ' + (i % 3 === 0 ? 'w1' : 'w2')}/>
+        <span className={'sk sk-line ' + (i % 2 ? 'w3' : 'w2')}/>
+      </span>
+    </div>)}
+  </div>;
+}
+
+export function SkeletonTiles({ count = 5 }: { count?: number }) {
+  return <div className="tiles" aria-hidden="true">
+    {Array.from({ length: count }, (_, i) => <div className="sk sk-tile" key={i}/>)}
+  </div>;
+}
+
+/** Ekran o'quvchilar uchun: yuklanayotgani eshitilsin. */
+export function Loading({ label = 'Yuklanmoqda' }: { label?: string }) {
+  return <span role="status" aria-live="polite" className="sr-only">{label}</span>;
+}
+
+/* ── Bildirishnomalar ──────────────────────────────────────────
+   Harakat natijasi ko'rinib tursin: yuborildi, hal qilindi, nusxalandi. */
+
+type Note = { id: number; text: string; tone: 'ok' | 'bad' };
+let nextId = 1;
+const listeners = new Set<(notes: Note[]) => void>();
+let notes: Note[] = [];
+
+function publish(next: Note[]) {
+  notes = next;
+  listeners.forEach(fn => fn(notes));
+}
+
+/** Pastda qisqa xabar ko'rsatadi. Xohlagan joydan chaqirish mumkin. */
+export function toast(text: string, tone: 'ok' | 'bad' = 'ok') {
+  const id = nextId++;
+  publish([...notes, { id, text, tone }]);
+  window.setTimeout(() => publish(notes.filter(note => note.id !== id)), tone === 'bad' ? 5000 : 3000);
+}
+
+export function Toasts() {
+  const [list, setList] = useState<Note[]>(notes);
+  useEffect(() => {
+    listeners.add(setList);
+    return () => { listeners.delete(setList); };
+  }, []);
+  if (!list.length) return null;
+  return <div className="toasts" role="status" aria-live="polite">
+    {list.map(note => <div key={note.id} className={'toast ' + note.tone}>
+      {note.tone === 'bad' ? <AlertCircle size={16}/> : <CheckCircle2 size={16}/>}{note.text}
+    </div>)}
+  </div>;
+}
+
+/** Esc bosilganda chaqiruvchini yopadi (panel, oynacha). */
+export function useEscape(active: boolean, close: () => void) {
+  useEffect(() => {
+    if (!active) return;
+    function onKey(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      if (event.target instanceof HTMLElement && event.target.closest('dialog')) return;
+      close();
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+}

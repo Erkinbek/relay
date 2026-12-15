@@ -30,4 +30,5 @@ async def test_client_is_pull_only(store):
     store.write("INSERT INTO bots (id, name, token_enc) VALUES ('b','n',?)", ls.seal("1:x"))
     await ls.listen(store.one("SELECT * FROM bots WHERE id='b'"))
     assert made["receive_updates"] is False
+    assert made["flood_sleep_threshold"] == 60  # short FloodWaits are awaited, not raised
     assert made["instance"].handlers == []
