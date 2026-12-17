@@ -395,22 +395,30 @@ class Store:
         rows = self.db.execute("SELECT id, payload FROM updates WHERE payload_hash IS NULL").fetchall()
         for row in rows:
             self.db.execute("UPDATE updates SET payload_hash=? WHERE id=?", (payload_hash(row["payload"]), row["id"]))
-        self.db.execute("""DELETE FROM updates WHERE id NOT IN (
-            SELECT MIN(id) FROM updates GROUP BY bot_id, payload_hash
-        )""")
-        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS updates_identity ON updates(bot_id, payload_hash)")
+        self._ensure_postgres_identity("updates", "bot_id, payload_hash")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS bots_telegram_id ON bots(telegram_id)")
         self.db.execute("""CREATE INDEX IF NOT EXISTS message_identity
                            ON messages(bot_id, user_id, message_id)""")
         self.db.execute("UPDATE messages SET chat_id = user_id WHERE chat_id IS NULL")
-        self.db.execute("""DELETE FROM messages WHERE id NOT IN (
-            SELECT MIN(id) FROM messages GROUP BY bot_id, chat_id, message_id
-        )""")
-        self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS messages_identity
-                           ON messages(bot_id, chat_id, message_id)""")
+        self._ensure_postgres_identity("messages", "bot_id, chat_id, message_id")
         self.db.execute("""INSERT INTO cursors (bot_id, scope, pts, qts, date)
                            SELECT bot_id, 'common', pts, qts, date FROM message_cursor
                            ON CONFLICT DO NOTHING""")
+
+    def _ensure_postgres_identity(self, table, keys):
+        # Only legacy tables need deduplication. A large NOT IN subquery can
+        # rescan the entire result per message while startup holds table locks.
+        index = f"{table}_identity"
+        if self.db.execute("SELECT to_regclass(?) IS NOT NULL", (index,)).fetchone()[0]:
+            return
+        self.db.execute(f"""
+            DELETE FROM {table} AS target USING (
+                SELECT id, row_number() OVER (PARTITION BY {keys} ORDER BY id) AS position
+                FROM {table}
+            ) AS ranked
+            WHERE target.id = ranked.id AND ranked.position > 1
+        """)
+        self.db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {table}({keys})")
 
     def add_column(self, table, name, definition):
         columns = self.db.execute(f"PRAGMA table_info({table})")
