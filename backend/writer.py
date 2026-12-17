@@ -3,12 +3,14 @@
 Callers submit an op (a function of the connection) and await its future. The
 writer takes the first queued op plus whatever else is already waiting (up to
 max_batch), runs them in one transaction on its own connection inside a worker
-thread, so the event loop never waits on the disk. If the batch fails, each op
-is retried alone: only the op that is really broken fails, and an op that fails
-leaves nothing half-written.
+thread, so the event loop never waits on the disk. Retry individual operations
+after a rolled-back batch. On connection errors the commit outcome can be
+unknown, so callers must recover from the persisted checkpoint instead.
 """
 import asyncio
 import logging
+
+import psycopg
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +41,15 @@ class Writer:
         live = [(op, future) for op, future in batch if not future.cancelled()]
         try:
             await asyncio.to_thread(self._transaction, [op for op, _ in live])
+        except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+            # A disconnect during COMMIT leaves the result unknown. A fresh
+            # checkout must resume from persisted cursors/outbox state, not
+            # blindly re-run every callback on a second connection.
+            log.warning("Database connection failed (%s)", type(exc).__name__)
+            for _, future in live:
+                if not future.done():
+                    future.set_exception(exc)
+            return
         except Exception:
             for op, future in live:
                 try:

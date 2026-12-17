@@ -2,9 +2,11 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from collections.abc import Mapping
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 
-import psycopg
+from psycopg_pool import ConnectionPool
 
 from telethon.tl import types
 
@@ -38,6 +40,11 @@ MESSAGE_UPSERT = """
 """
 
 
+def db_timestamp(conn, value):
+    # Keep PostgreSQL's native datetime type and SQLite's existing ISO format.
+    return value.isoformat(" ") if value is not None and isinstance(conn, sqlite3.Connection) else value
+
+
 def upsert_message(conn, bot_id, user_id, message, direction, sender=None):
     if isinstance(message, types.MessageService):
         media = "service"
@@ -47,7 +54,7 @@ def upsert_message(conn, bot_id, user_id, message, direction, sender=None):
     details = json.dumps(details, ensure_ascii=False, default=str) if details else None
     sender = sender or ("bot" if direction == "out" else "user")
     conn.execute(MESSAGE_UPSERT, (bot_id, user_id, user_id, str(message.id), getattr(message, "message", None) or "",
-                                  message.date, direction, media, sender, details))
+                                  db_timestamp(conn, message.date), direction, media, sender, details))
 
 
 def upsert_private(conn, bot_id, user_id, user, access_hash, message, sender=None):
@@ -96,11 +103,20 @@ def postgres_row_factory(cursor):
 
 
 class PostgresConnection:
-    """Small DB-API adapter keeping the existing store API on psycopg 3."""
+    """Borrow a healthy session per operation, pin it for a synchronous transaction."""
 
-    def __init__(self, connection):
-        self._connection = connection
-        self._transaction = None
+    def __init__(self, dsn, pool=None):
+        self._owns_pool = pool is None
+        self.pool = pool or ConnectionPool(
+            dsn, min_size=1, max_size=8, timeout=4, open=True,
+            kwargs={"autocommit": True, "row_factory": postgres_row_factory, "connect_timeout": 3},
+            check=ConnectionPool.check_connection,
+        )
+        self._local = threading.local()
+
+    def _borrow(self):
+        active = getattr(self._local, "active", None)
+        return nullcontext(active) if active is not None else self.pool.connection()
 
     @staticmethod
     def _sql(sql):
@@ -111,22 +127,32 @@ class PostgresConnection:
         return sql.replace("?", "%s")
 
     def execute(self, sql, parameters=()):
-        return self._connection.execute(self._sql(sql), parameters)
+        # Regular psycopg cursors buffer the complete result before checkout ends.
+        with self._borrow() as conn:
+            return conn.execute(self._sql(sql), parameters)
 
     def executemany(self, sql, parameters):
-        return self._connection.cursor().executemany(self._sql(sql), parameters)
+        with self._borrow() as conn:
+            return conn.cursor().executemany(self._sql(sql), parameters)
 
     def __enter__(self):
-        self._transaction = self._connection.transaction()
-        self._transaction.__enter__()
+        if getattr(self._local, "active", None) is not None:
+            raise RuntimeError("Nested store transaction")
+        with ExitStack() as stack:
+            conn = stack.enter_context(self.pool.connection())
+            stack.enter_context(conn.transaction())
+            self._local.active = conn
+            self._local.stack = stack.pop_all()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        transaction, self._transaction = self._transaction, None
-        return transaction.__exit__(exc_type, exc_value, traceback)
+        stack = self._local.stack
+        del self._local.active, self._local.stack
+        return stack.__exit__(exc_type, exc_value, traceback)
 
     def close(self):
-        self._connection.close()
+        if self._owns_pool:
+            self.pool.close()
 
 
 def is_postgres_dsn(path):
@@ -135,8 +161,7 @@ def is_postgres_dsn(path):
 
 def connect(path, check_same_thread=True):
     if is_postgres_dsn(path):
-        conn = psycopg.connect(path, autocommit=True, row_factory=postgres_row_factory)
-        return PostgresConnection(conn)
+        return PostgresConnection(path)
     conn = sqlite3.connect(path, check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -146,11 +171,16 @@ def connect(path, check_same_thread=True):
 class Store:
     def __init__(self, path):
         self.path = path
+        self._owner = threading.get_ident()
         self.is_postgres = is_postgres_dsn(path)
         self.db = connect(path)
         if self.is_postgres:
-            with self.db:
-                self._initialize_postgres()
+            try:
+                with self.db:
+                    self._initialize_postgres()
+            except BaseException:
+                self.db.close()
+                raise
             return
         self.db.executescript("""
             PRAGMA journal_mode = WAL;
@@ -188,6 +218,7 @@ class Store:
                 message_id TEXT NOT NULL, text TEXT, received_at TEXT DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS messages_lookup ON messages(bot_id, user_id, received_at);
+            CREATE INDEX IF NOT EXISTS messages_thread_order ON messages(bot_id, user_id, CAST(message_id AS BIGINT) DESC);
             CREATE INDEX IF NOT EXISTS messages_by_received_at ON messages(received_at);
             CREATE INDEX IF NOT EXISTS messages_by_bot_received_at ON messages(bot_id, received_at);
             CREATE INDEX IF NOT EXISTS messages_by_user_received_at ON messages(user_id, received_at);
@@ -236,6 +267,11 @@ class Store:
             self.add_column("messages", "media_json", "TEXT")
             self.add_column("users", "blocked_at", "TEXT")
             self.add_column("outbox", "random_id", "INTEGER")
+            self.add_column("conversation_state", "resolved_message_id", "TEXT")
+            self.add_column("outbox", "request_id", "TEXT")
+            self.add_column("campaigns", "request_id", "TEXT")
+            self.add_column("campaigns", "audience_version", "TEXT")
+            self._request_indexes()
             self.add_column("updates", "payload_json", "TEXT")
             # Update dedupe used to compare every stored payload of the bot, so each insert got
             # slower as the table grew. A hash with a unique index makes it one index lookup.
@@ -307,15 +343,17 @@ class Store:
                 direction TEXT, media_type TEXT, chat_id TEXT, sender TEXT, collected_at TIMESTAMPTZ, media_json TEXT
             );
             CREATE INDEX IF NOT EXISTS messages_lookup ON messages(bot_id, user_id, received_at);
-            CREATE INDEX IF NOT EXISTS messages_by_received_at ON messages(received_at);
+            CREATE INDEX IF NOT EXISTS messages_event_order ON messages(received_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS messages_by_bot_received_at ON messages(bot_id, received_at);
             CREATE INDEX IF NOT EXISTS messages_by_user_received_at ON messages(user_id, received_at);
+            CREATE INDEX IF NOT EXISTS gaps_event_order ON gaps(started_at DESC, id DESC);
             CREATE TABLE IF NOT EXISTS updates (
                 id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, bot_id TEXT NOT NULL, kind TEXT NOT NULL,
                 payload BYTEA NOT NULL, received_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
                 payload_json TEXT, payload_hash TEXT
             );
             CREATE INDEX IF NOT EXISTS updates_by_bot ON updates(bot_id, id);
+            CREATE INDEX IF NOT EXISTS updates_event_order ON updates(received_at DESC, id DESC);
             CREATE TABLE IF NOT EXISTS campaigns (
                 id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, bot_id TEXT NOT NULL,
                 text TEXT NOT NULL, audience_json TEXT NOT NULL, total BIGINT NOT NULL DEFAULT 0,
@@ -379,6 +417,10 @@ class Store:
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS access_hash TEXT",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ",
             "ALTER TABLE outbox ADD COLUMN IF NOT EXISTS random_id BIGINT",
+            "ALTER TABLE conversation_state ADD COLUMN IF NOT EXISTS resolved_message_id TEXT",
+            "ALTER TABLE outbox ADD COLUMN IF NOT EXISTS request_id TEXT",
+            "ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS request_id TEXT",
+            "ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS audience_version TEXT",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS direction TEXT",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_type TEXT",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS chat_id TEXT",
@@ -390,6 +432,11 @@ class Store:
         ):
             self.db.execute(statement)
 
+        self._request_indexes()
+        self.db.execute("""CREATE INDEX IF NOT EXISTS messages_thread_order
+                           ON messages(bot_id, user_id, (message_id::bigint) DESC)""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS messages_first_incoming
+                           ON messages(user_id, received_at) WHERE direction='in'""")
         # Complete in-place migrations for PostgreSQL installations created by an
         # earlier Relay build.
         rows = self.db.execute("SELECT id, payload FROM updates WHERE payload_hash IS NULL").fetchall()
@@ -404,6 +451,10 @@ class Store:
         self.db.execute("""INSERT INTO cursors (bot_id, scope, pts, qts, date)
                            SELECT bot_id, 'common', pts, qts, date FROM message_cursor
                            ON CONFLICT DO NOTHING""")
+
+    def _request_indexes(self):
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS outbox_request ON outbox(request_id)")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS campaigns_request ON campaigns(request_id)")
 
     def _ensure_postgres_identity(self, table, keys):
         # Only legacy tables need deduplication. A large NOT IN subquery can
@@ -428,17 +479,31 @@ class Store:
         return False
 
     def open_writer(self):
+        if self.is_postgres:
+            return PostgresConnection(self.path, pool=self.db.pool)
         return connect(self.path, check_same_thread=False)
 
+    @contextmanager
+    def session(self):
+        # FastAPI dispatches synchronous routes to worker threads. SQLite sessions
+        # must stay on their creating thread. The PostgreSQL adapter handles pooling.
+        if self.is_postgres or threading.get_ident() == self._owner:
+            yield self.db
+        else:
+            with closing(connect(self.path)) as conn:
+                yield conn
+
     def write(self, sql, *values):
-        with self.db:
-            self.db.execute(sql, values)
+        with self.session() as conn, conn:
+            conn.execute(sql, values)
 
     def one(self, sql, *values):
-        return self.db.execute(sql, values).fetchone()
+        with self.session() as conn:
+            return conn.execute(sql, values).fetchone()
 
     def all(self, sql, *values):
-        return [dict(row) for row in self.db.execute(sql, values)]
+        with self.session() as conn:
+            return [dict(row) for row in conn.execute(sql, values)]
 
     def status(self, bot_id, status, error=None):
         self.write("UPDATE bots SET status=?, last_error=? WHERE id=?", status, error, bot_id)

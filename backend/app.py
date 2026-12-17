@@ -114,6 +114,7 @@ class NewBot(BotToken):
 
 
 class Outgoing(BaseModel):
+    request_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{16,96}$")
     userId: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
     text: str = Field(min_length=1, max_length=4096)
 
@@ -151,7 +152,7 @@ def telegram_settings():
 
 
 @api.get("/settings")
-async def get_settings():
+def get_settings():
     return {"telegram": telegram_settings()}
 
 
@@ -178,7 +179,7 @@ async def save_telegram_settings(data: TelegramSettings):
 
 
 @api.get("/bots")
-async def bots():
+def bots():
     return app.state.store.all(f"SELECT {BOT_COLUMNS} FROM bots ORDER BY created_at DESC")
 
 
@@ -231,7 +232,7 @@ async def stop_bot(bot_id: str):
 
 
 @api.get("/bots/{bot_id}/history")
-async def history_status(bot_id: str):
+def history_status(bot_id: str):
     get_bot(bot_id)
     row = history_restore.status(app.state.store, bot_id)
     return dict(row) if row else {"state": "idle"}
@@ -249,7 +250,7 @@ async def restore_history(bot_id: str):
 
 
 @api.post("/bots/{bot_id}/history/pause")
-async def pause_history(bot_id: str):
+def pause_history(bot_id: str):
     get_bot(bot_id)
     try:
         return dict(history_restore.pause(app.state.store, bot_id))
@@ -258,7 +259,7 @@ async def pause_history(bot_id: str):
 
 
 @api.get("/bots/{bot_id}/users")
-async def users(bot_id: str):
+def users(bot_id: str):
     get_bot(bot_id)
     return app.state.store.all("""
         SELECT u.user_id, u.username, u.first_name, u.last_name, u.updated_at,
@@ -268,26 +269,35 @@ async def users(bot_id: str):
         LEFT JOIN messages AS m ON m.id = (
             SELECT recent.id FROM messages AS recent
             WHERE recent.bot_id=u.bot_id AND recent.user_id=u.user_id
-            ORDER BY recent.received_at DESC, CAST(recent.message_id AS BIGINT) DESC LIMIT 1
+            ORDER BY CAST(recent.message_id AS BIGINT) DESC LIMIT 1
         )
         WHERE u.bot_id=? ORDER BY COALESCE(m.received_at, u.updated_at) DESC, u.user_id
     """, bot_id)
 
 
 @api.get("/bots/{bot_id}/messages")
-async def messages(bot_id: str, userId: str | None = None, limit: int = Query(100, ge=1, le=500),
+def messages(bot_id: str, userId: str | None = None, limit: int = Query(100, ge=1, le=500),
                    before: int | None = Query(None, ge=1)):
     get_bot(bot_id)
-    return app.state.store.all("""
-        SELECT id, user_id, message_id, text, received_at, direction, media_type, sender, media_json FROM messages
-        WHERE bot_id=? AND (? IS NULL OR user_id=?)
-          AND (? IS NULL OR CAST(message_id AS BIGINT) < ?)
-        ORDER BY received_at DESC, CAST(message_id AS BIGINT) DESC LIMIT ?
+    # Match the thread's sort to its Telegram ID cursor, including late imports.
+    order = "CAST(m.message_id AS BIGINT) DESC" if userId else "m.received_at DESC, CAST(m.message_id AS BIGINT) DESC"
+    rows = app.state.store.all(f"""
+        SELECT m.id, m.user_id, m.message_id, m.text, m.received_at, m.direction, m.media_type, m.sender, m.media_json,
+               CASE WHEN cs.resolved_message_id IS NOT NULL
+                    THEN CAST(m.message_id AS BIGINT) <= CAST(cs.resolved_message_id AS BIGINT)
+                    ELSE datetime(cs.resolved_at) >= datetime(m.received_at) END AS resolved
+        FROM messages m LEFT JOIN conversation_state cs ON cs.bot_id=m.bot_id AND cs.user_id=m.user_id
+        WHERE m.bot_id=? AND (? IS NULL OR m.user_id=?)
+          AND (? IS NULL OR CAST(m.message_id AS BIGINT) < ?)
+        ORDER BY {order} LIMIT ?
     """, bot_id, userId, userId, before, before, limit)
+    for row in rows:
+        row["resolved"] = bool(row["resolved"])
+    return rows
 
 
 @api.get("/bots/{bot_id}/updates")
-async def updates(bot_id: str, limit: int = Query(50, ge=1, le=200)):
+def updates(bot_id: str, limit: int = Query(50, ge=1, le=200)):
     get_bot(bot_id)
     return app.state.store.all("""
         SELECT id, kind, received_at, payload_json FROM updates WHERE bot_id=? ORDER BY id DESC LIMIT ?
@@ -295,7 +305,7 @@ async def updates(bot_id: str, limit: int = Query(50, ge=1, le=200)):
 
 
 @api.get("/bots/{bot_id}/gaps")
-async def gaps(bot_id: str):
+def gaps(bot_id: str):
     get_bot(bot_id)
     return app.state.store.all("""
         SELECT id, scope, from_pts, to_pts, started_at, reason, recovered
@@ -349,6 +359,20 @@ async def media_file(bot_id: str, message_id: int, thumb: bool = False):
 SEND_WAIT = 12
 
 
+def previous_send(store, bot_id, data):
+    row = store.one("SELECT * FROM outbox WHERE request_id=?", data.request_id)
+    if not row:
+        return None
+    if (row["bot_id"], row["user_id"], row["text"]) != (bot_id, data.userId, data.text):
+        raise HTTPException(409, "Ushbu so‘rov identifikatori boshqa xabar uchun ishlatilgan")
+    if row["status"] == "sent":
+        return {"ok": True, "messageId": str(row["message_id"])}
+    if row["status"] == "queued":
+        return {"ok": True, "queued": True, "outboxId": row["id"]}
+    raise HTTPException(502, f"Telegram xabarni yubormadi ({row['error'] or row['status']})",
+                        headers={"X-Relay-Delivery": "failed"})
+
+
 @api.post("/bots/{bot_id}/send")
 async def send(bot_id: str, data: Outgoing):
     """Queue the reply; the outbox worker sends it within Telegram's rate limit and awaits FloodWaits."""
@@ -356,24 +380,33 @@ async def send(bot_id: str, data: Outgoing):
     if not data.text.strip():
         raise HTTPException(400, "Xabarni kiriting")
     store = app.state.store
+    previous = previous_send(store, bot_id, data)
+    if previous:
+        return previous
     if store.one("SELECT 1 FROM users WHERE bot_id=? AND user_id=?", bot_id, data.userId) is None:
         raise HTTPException(404, "Foydalanuvchi ushbu bot bazasida topilmadi")
     client = app.state.listeners.clients.get(bot_id)
     if not client or not client.is_connected():
         raise HTTPException(409, "Bot Telegram’ga ulanmagan")
     with store.db:
-        outbox_id = store.db.execute(
-            "INSERT INTO outbox (bot_id, user_id, text) VALUES (?, ?, ?) RETURNING id",
-            (bot_id, data.userId, data.text),
-        ).fetchone()[0]
+        inserted = store.db.execute("""
+            INSERT INTO outbox (bot_id, user_id, text, request_id) VALUES (?, ?, ?, ?)
+            ON CONFLICT(request_id) DO NOTHING RETURNING id
+        """, (bot_id, data.userId, data.text, data.request_id)).fetchone()
+        if not inserted:
+            return previous_send(store, bot_id, data)
+        outbox_id = inserted[0]
     future = outbox.waiter(outbox_id)
     app.state.listeners.wake(bot_id)
     try:
-        message_id = await asyncio.wait_for(asyncio.shield(future), SEND_WAIT)
+        message_id = await asyncio.wait_for(future, SEND_WAIT)
     except asyncio.TimeoutError:
         return {"ok": True, "queued": True, "outboxId": outbox_id}
     except RuntimeError as exc:
-        raise HTTPException(502, f"Telegram xabarni yubormadi ({exc})") from None
+        raise HTTPException(502, f"Telegram xabarni yubormadi ({exc})",
+                            headers={"X-Relay-Delivery": "failed"}) from None
+    finally:
+        outbox.discard_waiter(outbox_id)
     return {"ok": True, "messageId": str(message_id)}
 
 

@@ -17,7 +17,7 @@ log = logging.getLogger(__name__)
 
 async def backfill_media(client, store, writer, bot_id, sleep=asyncio.sleep, batch=100):
     while True:
-        rows = store.all("""
+        rows = await asyncio.to_thread(store.all, """
             SELECT message_id FROM messages
             WHERE bot_id = ? AND media_type IS NOT NULL AND media_json IS NULL
             ORDER BY id DESC LIMIT ?

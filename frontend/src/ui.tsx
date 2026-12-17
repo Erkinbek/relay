@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { Status } from './api';
 
 export const statusLabel: Record<Status, string> = {
@@ -68,6 +68,19 @@ export function StatusBadge({ status }: { status: Status }) {
 }
 
 export const n = (value: number | null | undefined) => (value ?? 0).toLocaleString('uz-UZ').replace(/,/g, ' ');
+
+export function Pager({ offset, size, total, onChange }: {
+  offset: number; size: number; total: number; onChange(offset: number): void;
+}) {
+  if (!offset && total <= size) return null;
+  return <nav className="pager" aria-label="Sahifalar">
+    <button type="button" className="quiet small" aria-label="Oldingi sahifa" disabled={!offset}
+      onClick={() => onChange(Math.max(0, offset - size))}><ChevronLeft size={16}/></button>
+    <span className="num" aria-live="polite">{offset < total ? n(offset + 1) + '–' + n(Math.min(total, offset + size)) : '0'} / {n(total)}</span>
+    <button type="button" className="quiet small" aria-label="Keyingi sahifa" disabled={offset + size >= total}
+      onClick={() => onChange(offset + size)}><ChevronRight size={16}/></button>
+  </nav>;
+}
 
 /* ── Yuklanish skeletlari ──────────────────────────────────────
    Matnli "Yuklanmoqda…" o'rniga kontent shaklidagi joy egallaydi,

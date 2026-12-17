@@ -1,3 +1,10 @@
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from telethon import errors
+
+import listeners as listeners_module
 from listeners import Listeners
 
 
@@ -32,13 +39,6 @@ async def test_client_is_pull_only(store):
     assert made["receive_updates"] is False
     assert made["flood_sleep_threshold"] == 60  # short FloodWaits are awaited, not raised
     assert made["instance"].handlers == []
-
-
-import asyncio  # noqa: E402
-
-from telethon import errors  # noqa: E402
-
-import listeners as listeners_module  # noqa: E402
 
 
 def make(store, outcomes, sleep):
@@ -162,3 +162,83 @@ async def test_a_failing_connection_comes_back(store):
     ls.start(store.one("SELECT * FROM bots WHERE id='b'"))
     await asyncio.wait_for(ls.tasks["b"], 2)
     assert len(attempts) == 2 and waits == [listeners_module.RETRY_DELAYS[0]]
+
+
+@pytest.mark.parametrize("failure", ["exception", "return", "cancel"])
+async def test_worker_exit_restarts_without_parallel_outboxes(store, monkeypatch, failure):
+    class Client:
+        def __init__(self, *args, **kwargs):
+            self.disconnected = asyncio.get_running_loop().create_future()
+
+        async def start(self, **kwargs):
+            pass
+
+        async def get_me(self):
+            return SimpleNamespace(bot=True, id=1)
+
+        async def disconnect(self):
+            if not self.disconnected.done():
+                self.disconnected.set_result(None)
+
+    started_again = asyncio.Event()
+    active, attempts, waits = [], [], []
+
+    async def idle(*args):
+        await asyncio.Event().wait()
+
+    async def outbox(client, *args):
+        active.append(client)
+        attempts.append(len(active))
+        try:
+            if len(attempts) == 1:
+                if failure == "exception":
+                    raise RuntimeError("not shown to the admin")
+                if failure == "cancel":
+                    raise asyncio.CancelledError
+                return
+            started_again.set()
+            await idle()
+        finally:
+            active.remove(client)
+
+    async def sleep(delay):
+        waits.append((delay, store.one("SELECT status FROM bots")["status"], len(active)))
+
+    for name in ("reconcile", "restore", "backfill_media"):
+        monkeypatch.setattr(listeners_module, name, idle)
+    monkeypatch.setattr(listeners_module, "run_outbox", outbox)
+    ls = Listeners(store, 1, "h", bytes(32), client_factory=Client, sleep=sleep)
+    store.write("INSERT INTO bots (id, name, token_enc) VALUES ('b','n',?)", ls.seal("1:x"))
+    ls.start(store.one("SELECT * FROM bots WHERE id='b'"))
+    try:
+        await asyncio.wait_for(started_again.wait(), 2)
+        assert waits == [(5, "error", 0)]
+        assert attempts == [1, 1]
+        assert store.one("SELECT status FROM bots")["status"] == "running"
+        detail = store.one("SELECT detail FROM bot_events WHERE kind='worker_error'")["detail"]
+        assert "outbox" in detail and "not shown" not in detail
+    finally:
+        await ls.stop("b")
+    assert not active and not ls.tasks and not ls.clients
+    assert store.one("SELECT status FROM bots")["status"] == "stopped"
+
+
+async def test_supervisor_retries_even_when_database_status_writes_fail(store, monkeypatch):
+    waits = []
+    original_one, original_write = store.one, store.write
+
+    def unavailable(*args):
+        raise ConnectionError("database offline")
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        monkeypatch.setattr(store, "one", original_one)
+        monkeypatch.setattr(store, "write", original_write)
+
+    ls = make(store, ["fatal"], sleep)
+    ls.start(store.one("SELECT * FROM bots WHERE id='b'"))
+    monkeypatch.setattr(store, "one", unavailable)
+    monkeypatch.setattr(store, "write", unavailable)
+    await asyncio.wait_for(ls.tasks["b"], 2)
+    assert waits == [5]
+    assert store.one("SELECT last_error FROM bots")["last_error"] == "xato"

@@ -1,0 +1,218 @@
+"""Browser regressions against the built panel. Every request is intercepted."""
+import os
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+DIST = Path(__file__).resolve().parents[1] / "dist"
+ORIGIN = "http://127.0.0.1:5173"
+BOT = {"id": "b", "status": "running", "name": "Test bot", "gaps": 0, "users": 501, "messages": 200}
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def person(i):
+    return {"user_id": str(i), "first_name": f"Person {i}", "messages": 60, "tags": [], "note": f"Note {i}",
+            "bots": [{"bot_id": "b", "bot_name": BOT["name"], "messages": 60, "blocked": False}]}
+
+
+class Panel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.playwright = sync_playwright().start()
+        cls.browser = cls.playwright.chromium.launch(channel=os.getenv("RELAY_BROWSER_CHANNEL") or None)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.playwright.stop()
+
+    def setUp(self):
+        self.page = self.browser.new_page(viewport={"width": 1440, "height": 900}, timezone_id="Asia/Tashkent")
+        self.addCleanup(self.page.close)
+        self.errors, self.sends, self.campaigns, self.resolves = [], [], [], []
+        self.old_page, self.event_calls = None, 0
+        self.page.on("pageerror", lambda exc: self.errors.append(str(exc)))
+        self.page.route("**/*", self.respond)
+        self.page.add_init_script("sessionStorage.setItem('adminKey','test')")
+        self.page.clock.install()
+        self.page.goto(ORIGIN)
+
+    def tearDown(self):
+        self.assertEqual(self.errors, [])
+
+    def respond(self, route):
+        req = route.request
+        url = urlsplit(req.url)
+        if not req.url.startswith(ORIGIN + "/"):
+            return route.abort()
+        if not url.path.startswith("/api/"):
+            path = (DIST / (url.path.lstrip("/") or "index.html")).resolve()
+            if path.is_relative_to(DIST) and path.is_file():
+                return route.fulfill(path=path)
+            return route.fulfill(status=404, body="")
+        path, query = url.path[4:], parse_qs(url.query)
+        offset = int(query.get("offset", [0])[0])
+        limit = int(query.get("limit", [100])[0])
+        if path == "/bots":
+            data = [BOT]
+        elif path == "/counts":
+            data = {"unanswered": 201}
+        elif path == "/settings":
+            data = {"telegram": {"source": "env"}}
+        elif path == "/overview":
+            hours = int(query["hours"][0])
+            size = {1: 12, 24: 24, 168: 7}[hours]
+            start = NOW - timedelta(hours=hours)
+            rows = [{"hour": (start + (NOW - start) * i / size).isoformat(), "inn": int(i == 0), "out": 0, "unknown": 0}
+                    for i in range(size)]
+            data = {"range_start": start.isoformat(), "range_end": NOW.isoformat(), "activity": rows, "bots": [BOT],
+                    "totals": {"messages": 1, "active_users": 1, "new_users": 1, "bots": 1, "running": 1, "gaps": 0}}
+        elif path == "/users":
+            self.assertLessEqual(limit, 500)
+            data = {"total": 501, "users": [person(i + 1) for i in range(offset, min(offset + limit, 501))]}
+        elif path == "/users/2":
+            return route.fulfill(status=500, json={"detail": "profile unavailable"})
+        elif path.startswith("/users/"):
+            data = person(int(path.split("/")[-1]))
+        elif path == "/conversations":
+            self.assertEqual(query["paged"], ["true"])
+            items = [{**person(i + 1), "bot_id": "b", "bot_name": BOT["name"], "open": True,
+                      "last_message_at": NOW.isoformat(), "last_direction": "in", "last_message_id": "100"}
+                     for i in range(offset, min(offset + limit, 201))]
+            data = {"total": 201, "items": items, "unanswered": 201}
+        elif path == "/bots/b/messages":
+            user = query["userId"][0]
+            if "before" in query:
+                self.old_page = route
+                return
+            if user == "2":
+                return route.fulfill(status=500, json={"detail": "history unavailable"})
+            data = [{"id": i, "message_id": str(i), "user_id": user, "direction": "in", "text": f"Thread {user} row {i}",
+                     "received_at": NOW.isoformat()} for i in range(100, 40, -1)]
+        elif path.endswith("/resolve"):
+            self.resolves.append(req.post_data_json)
+            data = {"ok": True}
+        elif path == "/bots/b/send":
+            self.sends.append(req.post_data_json)
+            if len(self.sends) == 1:
+                return route.fulfill(status=502, body="gateway failed")
+            data = {"ok": True, "messageId": "101"}
+        elif path == "/broadcasts/preview":
+            audience = req.post_data_json["audience"]
+            count = len(audience["user_ids"]) if audience["kind"] == "users" else 501
+            data = {"count": count, "audience_version": ("a" if count == 1 else "b") * 64}
+        elif path == "/broadcasts" and req.method == "POST":
+            self.campaigns.append(req.post_data_json)
+            if len(self.campaigns) == 1:
+                return route.fulfill(status=409, json={"detail": "preview changed"})
+            if len(self.campaigns) == 2:
+                return route.abort()
+            data = {"id": 7, "total": 501}
+        elif path in ("/broadcasts", "/tags"):
+            data = []
+        elif path == "/events":
+            self.event_calls += 1
+            top = 100 if "before" in query else 200
+            data = [{"source": "message", "id": i, "bot_id": "b", "bot_name": BOT["name"], "kind": "message",
+                     "text": f"Event {i}", "at": NOW.isoformat()} for i in range(top, top - 100, -1)]
+        else:
+            self.errors.append(path)
+            return route.abort()
+        route.fulfill(json=data)
+
+    def nav(self, label):
+        self.page.locator(".side-nav").get_by_role("button", name=label, exact=True).click()
+
+    def test_chart_and_user_paging(self):
+        p = self.page
+        p.get_by_role("button", name="1 soat").click()
+        expect(p.locator(".bars > div")).to_have_count(12)
+        self.assertIn("1 kiruvchi", p.locator(".bars > div").first.get_attribute("title"))
+        self.nav("Foydalanuvchilar")
+        p.locator("tbody input").first.check()
+        for i in range(5):
+            p.get_by_label("Keyingi sahifa").click()
+            expect(p.locator("tbody strong").first).to_have_text(f"Person {(i + 1) * 100 + 1}")
+        expect(p.locator(".selection-bar")).to_contain_text("1 ta tanlandi")
+        p.locator("tbody input").first.check()
+        expect(p.locator(".selection-bar")).to_contain_text("2 ta tanlandi")
+
+    def test_thread_switch_and_interrupted_send(self):
+        self.nav("Suhbatlar")
+        p = self.page
+        expect(p.locator(".chips")).to_contain_text("201")
+        p.locator(".thread").first.click()
+        expect(p.locator("#note-1")).to_have_value("Note 1")
+        p.locator("#reply").fill("hello")
+        p.locator(".compose button").click()
+        expect(p.locator(".chat .error")).to_be_visible()
+        p.locator(".compose button").click()
+        expect(p.locator("#reply")).to_have_value("")
+        self.assertEqual(self.sends[0]["request_id"], self.sends[1]["request_id"])
+        p.get_by_text("Hal qilindi", exact=True).click()
+        p.get_by_text("Eskiroq xabarlar", exact=True).click()
+        expect(p.get_by_text("Jonli rejimga qaytish", exact=True)).to_be_visible()
+        self.assertEqual(self.resolves, [{"resolved": True, "message_id": "100"}])
+        p.locator(".thread").nth(1).click()
+        expect(p.locator(".profile")).to_contain_text("profile unavailable")
+        self.old_page.fulfill(json=[{"id": 40, "user_id": "1", "message_id": "40", "text": "late"}])
+        expect(p.locator(".history")).to_contain_text("history unavailable")
+        expect(p.locator(".msg, .profile textarea")).to_have_count(0)
+        expect(p.locator("#reply")).to_be_disabled()
+        p.get_by_label("Keyingi sahifa").click()
+        expect(p.locator(".thread").first).to_contain_text("Person 101")
+
+    def test_reconfirm_new_audience_and_retry(self):
+        self.nav("Yuborish")
+        p = self.page
+        p.locator("input[name=aud]").last.check()
+        p.locator(".picker-list li").first.click()
+        p.locator("#send-text").fill("test")
+        ask, confirm = p.locator(".composer-foot button"), p.locator(".confirm .primary")
+        ask.click()
+        expect(p.locator(".confirm")).to_contain_text("1 ta")
+        p.locator("input[name=aud]").first.check()
+        expect(confirm).to_have_count(0)
+        expect(p.locator(".recipients strong")).to_have_text("501")
+        self.assertFalse(self.campaigns)
+        ask.click()
+        p.locator("#send-text").fill("changed")
+        expect(confirm).to_have_count(0)
+        ask.click()
+        confirm.click()
+        expect(p.locator(".composer .error")).to_have_text("preview changed")
+        expect(confirm).to_have_count(0)
+        ask.click()
+        confirm.click()
+        expect(p.locator(".composer .error")).to_be_visible()
+        confirm.click()
+        expect(p.locator(".composer .all-good")).to_contain_text("501")
+        self.assertNotEqual(self.campaigns[0]["request_id"], self.campaigns[1]["request_id"])
+        self.assertEqual(self.campaigns[1], self.campaigns[2])
+        self.assertEqual(self.campaigns[2]["audience_version"], "b" * 64)
+
+    def test_pausing_and_browsing_events(self):
+        self.nav("Hodisalar")
+        p = self.page
+        rows = p.locator(".events-table tbody tr")
+        expect(rows).to_have_count(100)
+        p.locator(".live").click()
+        p.clock.fast_forward(6000)
+        self.assertEqual(self.event_calls, 1)
+        p.get_by_text("Eskiroqlarini yuklash").click()
+        expect(rows).to_have_count(200)
+        p.clock.fast_forward(6000)
+        self.assertEqual(self.event_calls, 2)
+        expect(rows.nth(99)).to_contain_text("Event 101")
+        expect(rows.nth(100)).to_contain_text("Event 100")
+        p.locator(".live").click()
+        expect(rows).to_have_count(100)
+        p.clock.fast_forward(6000)
+        self.assertGreater(self.event_calls, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -35,15 +35,32 @@ def test_send_goes_through_the_outbox(client, db, monkeypatch):
     import app as backend
     connect_bot(db)
     monkeypatch.setattr(backend, "SEND_WAIT", 0.05)
-    r = client.post("/api/bots/b/send", json={"userId": "7", "text": "salom"}, headers=AUTH)
+    data = {"userId": "7", "text": "salom", "request_id": "direct-message-001"}
+    def send(**changes):
+        return client.post("/api/bots/b/send", json={**data, **changes}, headers=AUTH)
+
+    r = send()
     assert r.status_code == 200 and r.json()["queued"] is True
+    assert send().json() == r.json()
+    assert send(text="other").status_code == 409
+    assert send(request_id="").status_code == 422
     assert db.execute("SELECT user_id, text, status FROM outbox").fetchone() == ("7", "salom", "queued")
+    assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1
+    assert r.json()["outboxId"] not in backend.outbox._waiters
+    db.execute("UPDATE outbox SET status='sent', message_id=42")
+    assert send(request_id="direct-message-002").status_code == 200
+    backend.app.state.listeners.clients.clear()
+    assert send().json() == {"ok": True, "messageId": "42"}
+    db.execute("UPDATE outbox SET status='failed', error='Flood'")
+    assert send().status_code == 502
+    assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 2
 
 
 def test_send_needs_a_connected_bot(client, db):
     db.execute("INSERT INTO bots (id, name, token_enc) VALUES ('b','n','x')")
     db.execute("INSERT INTO users (bot_id, user_id, access_hash) VALUES ('b','7','1')")
-    assert client.post("/api/bots/b/send", json={"userId": "7", "text": "x"}, headers=AUTH).status_code == 409
+    data = {"userId": "7", "text": "x", "request_id": "direct-message-003"}
+    assert client.post("/api/bots/b/send", json=data, headers=AUTH).status_code == 409
 
 
 class MediaTelegram:

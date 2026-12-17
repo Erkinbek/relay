@@ -1,0 +1,204 @@
+"""Opt-in real PostgreSQL tests. Only touch a new, unique schema per test."""
+import asyncio
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
+from threading import Barrier
+from types import SimpleNamespace
+from urllib.parse import urlencode
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from psycopg import sql
+
+from broadcasts import NewBroadcast, audience_version, enqueue_campaign
+import history_restore
+from message_sync import pull_once
+from migrate_sqlite_to_postgres import BATCH_SIZE, TABLES, migrate
+from store import Store, payload_hash
+from tests.tl import FakeClient, diff, msg, state
+from writer import Writer
+
+AUTH = {"Authorization": "Bearer k"}
+
+
+@pytest.fixture
+def pg_url():
+    url = os.getenv("RELAY_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set RELAY_TEST_DATABASE_URL to a disposable PostgreSQL database")
+    schema = "relay_test_" + uuid4().hex
+    options = urlencode({"options": "-csearch_path=" + schema})
+    dsn = url + ("&" if "?" in url else "?") + options
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            with psycopg.connect(dsn) as check:
+                assert check.execute("SELECT current_schema()").fetchone()[0] == schema
+            yield dsn
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.fixture
+def pg_store(pg_url):
+    store = Store(pg_url)
+    with closing(store.db):
+        yield store
+
+
+async def test_reconnect_and_replay_from_persisted_cursor(pg_store, pg_url):
+    store = pg_store
+    writer = Writer(store.open_writer())
+    task = asyncio.create_task(writer.run())
+    try:
+        await pull_once(FakeClient([state(10), diff([msg(1, 7)], pts=11)]), store, writer, "b")
+        # Close this test's own pinned connection, including its uncommitted write.
+        with psycopg.connect(pg_url, autocommit=True) as other:
+            with pytest.raises(psycopg.OperationalError):
+                with store.db:
+                    pid = store.one("SELECT pg_backend_pid()")[0]
+                    store.db.execute("UPDATE cursors SET pts=999")
+                    assert other.execute("SELECT pg_terminate_backend(%s, 2000)", (pid,)).fetchone()[0]
+        assert store.one("SELECT pts FROM cursors")[0] == 11
+        client = FakeClient([diff([msg(2, 7)], pts=12)])
+        await pull_once(client, store, writer, "b")
+        assert client.requests[0].pts == 11
+        assert store.one("SELECT pts FROM cursors")[0] == 12
+        assert store.one("SELECT COUNT(*) FROM messages")[0] == 2
+    finally:
+        await writer.close()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_concurrent_confirmations_create_one_campaign(pg_store):
+    pg_store.write("INSERT INTO bots(id,name,token_enc) VALUES ('b','Bot','x')")
+    pg_store.write("INSERT INTO users(bot_id,user_id) VALUES ('b','1'),('b','2')")
+    data = NewBroadcast(bot="b", text="hello", audience={"kind": "all"}, request_id="pg-concurrent-request",
+                        audience_version="0" * 64)
+    data.audience_version = audience_version(data, ["1", "2"])
+    ready = Barrier(4, timeout=5)
+
+    def confirm():
+        ready.wait()
+        return enqueue_campaign(pg_store, data)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(confirm) for _ in range(4)]
+        results = [f.result(timeout=10) for f in futures]
+    assert all(r == results[0] for r in results)
+    assert pg_store.one("SELECT COUNT(*) FROM campaigns")[0] == 1
+    assert pg_store.one("SELECT COUNT(*) FROM outbox")[0] == 2
+
+
+def test_postgres_history_pause_and_counters(pg_store):
+    store = pg_store
+    store.write("INSERT INTO history_restore(bot_id, upper_id, next_id, state) VALUES ('b', 200, 200, 'running')")
+    result = SimpleNamespace(messages=[msg(i, i % 2 + 1) for i in range(1, 201)], users=[])
+    history_restore.pause(store, "b")
+    with store.db:
+        history_restore.save_batch(store.db, "b", 200, 1, result)
+    assert store.one("SELECT COUNT(*) FROM messages")[0] == 0
+    history_restore.begin(store, "b")
+    with store.db:
+        history_restore.save_batch(store.db, "b", 200, 1, result)
+        history_restore.save_batch(store.db, "b", 200, 1, result)
+    row = history_restore.status(store, "b")
+    assert (row["state"], row["next_id"], row["added_users"], row["added_messages"]) == ("complete", 0, 2, 200)
+
+
+def test_postgres_api_reports_paging_and_sends(pg_url, db_path, monkeypatch):
+    import app as backend
+    from tests.test_api import FakeTelegram
+
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    monkeypatch.setattr(backend, "SEND_WAIT", 0.01)
+    with TestClient(backend.app, headers=AUTH) as client:
+        store = backend.app.state.store
+        backend.app.state.listeners.clients["b"] = FakeTelegram()
+        with store.db:
+            store.db.execute("INSERT INTO bots(id, name, token_enc, telegram_id) VALUES ('b','Bot','x','1')")
+            store.db.execute("INSERT INTO users(bot_id, user_id) VALUES ('b','7'),('b','8')")
+            store.db.execute("""
+                INSERT INTO messages(bot_id, user_id, chat_id, message_id, text, direction, collected_at)
+                VALUES ('b','7','7','11','salom','in',CURRENT_TIMESTAMP),
+                       ('b','8','8','12','reply','out',CURRENT_TIMESTAMP)
+            """)
+            store.db.execute("INSERT INTO updates(bot_id, kind, payload) VALUES ('b','test',?)", (b"update",))
+            store.db.execute("INSERT INTO gaps(bot_id, scope, reason) VALUES ('b','common','test')")
+        for hours, slots in [(1, 12), (24, 24), (168, 7)]:
+            overview = client.get(f"/api/overview?hours={hours}&bot=b").json()
+            assert len(overview["activity"]) == slots
+            assert sum(r["inn"] + r["out"] for r in overview["activity"]) == 2
+            assert overview["totals"]["active_users"] == overview["totals"]["new_users"] == 1
+            assert overview["totals"]["latency_median"] == 0
+        assert client.get("/api/users?bot=b&blocked=false").json()["total"] == 2
+        assert client.get("/api/users/7").json()["messages"] == 1
+        assert client.get("/api/bots/b/health").json()["users"] == 2
+        assert client.get("/api/bots/b/messages?userId=7").json()[0]["message_id"] == "11"
+        page = client.get("/api/conversations?paged=true&limit=1&offset=1").json()
+        assert page["total"] == 2 and page["unanswered"] == 1
+        assert page["items"][0]["last_message_id"] == "11"
+        assert client.post("/api/conversations/b/7/resolve", json={"resolved": True, "message_id": "11"}).is_success
+        assert client.get("/api/counts").json()["unanswered"] == 0
+        events, params = [], {"limit": 1}
+        while len(events) < 5:
+            rows = client.get("/api/events", params=params).json()
+            if not rows:
+                break
+            row = rows[0]
+            events.append((row["source"], row["id"]))
+            params.update(before=row["at"], before_id=row["id"], before_source=row["source"])
+        assert len(events) == len(set(events)) == 4
+        assert client.get("/api/events?dir=in&q=salom").json()[0]["message_id"] == "11"
+        data = {"bot": "b", "audience": {"kind": "active", "days": 1}}
+        preview = client.post("/api/broadcasts/preview", json=data).json()
+        assert preview["count"] == 1
+        data.update(request_id="test-broadcast-pg", audience_version=preview["audience_version"], text="hello")
+        created = client.post("/api/broadcasts", json=data).json()
+        assert created["total"] == 1 and client.post("/api/broadcasts", json=data).json() == created
+        assert client.get("/api/broadcasts").json()[0]["queued"] == 1
+        data = {"userId": "7", "text": "hello", "request_id": "test-pg-direct-01"}
+        sent = client.post("/api/bots/b/send", json=data).json()
+        assert sent["queued"] and client.post("/api/bots/b/send", json=data).json() == sent
+        assert store.one("SELECT COUNT(*) FROM outbox")[0] == 2
+    with closing(Store(pg_url).db) as db:
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 2
+
+
+def test_migration_copies_batches_binary_data_and_resets_sequences(store, pg_url):
+    size = BATCH_SIZE * 2 + 1
+    with store.db:
+        store.db.execute("INSERT INTO bots(id, name, token_enc) VALUES ('b','Bot','x')")
+        store.db.execute("INSERT INTO users(bot_id, user_id) VALUES ('b','7')")
+        store.db.executemany("""
+            INSERT INTO messages(bot_id,user_id,message_id,text,received_at) VALUES ('b','7',?,?,?)
+        """, ((str(i), "o‘zbekcha\n\\", "2026-02-03T05:00:00+05:00") for i in range(1, size + 1)))
+        store.db.execute("INSERT INTO updates(bot_id,kind,payload) VALUES ('b','test',?)", (b"\x00\xff",))
+        store.db.execute("INSERT INTO message_cursor VALUES ('b',5,1,0),('c',1,1,0)")
+        store.db.execute("INSERT INTO cursors(bot_id,scope,pts,qts,date) VALUES ('c','common',9,0,1)")
+    counts = migrate(store.path, pg_url)
+    assert set(counts) == set(TABLES) and counts["messages"] == size and counts["cursors"] == 2
+    with psycopg.connect(pg_url) as db:
+        assert db.execute("SELECT payload, payload_hash FROM updates").fetchone() == (b"\x00\xff", payload_hash(b"\x00\xff"))
+        assert db.execute("SELECT pts FROM cursors ORDER BY bot_id").fetchall() == [(5,), (9,)]
+        row = db.execute("SELECT chat_id,text,received_at FROM messages WHERE id=%s", (size,)).fetchone()
+        assert row[:2] == ("7", "o‘zbekcha\n\\") and row[2] == datetime(2026, 2, 3, tzinfo=timezone.utc)
+        assert db.execute("""
+            INSERT INTO messages(bot_id,user_id,message_id) VALUES ('b','8','10000') RETURNING id
+        """).fetchone()[0] == size + 1
+    with pytest.raises(RuntimeError, match="bo'sh emas"):
+        migrate(store.path, pg_url)
+
+
+def test_migration_rolls_back_bad_data_after_an_earlier_table(store, pg_store, pg_url):
+    store.write("INSERT INTO bots(id, name, token_enc) VALUES ('b','Bot','x')")
+    store.write("INSERT INTO messages(bot_id,user_id,message_id,received_at) VALUES ('b','7','11','bad')")
+    with pytest.raises((psycopg.DataError, ValueError)):
+        migrate(store.path, pg_url)
+    assert pg_store.one("SELECT COUNT(*) FROM bots")[0] == 0
+    assert store.one("SELECT COUNT(*) FROM bots")[0] == 1

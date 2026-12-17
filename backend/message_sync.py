@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from telethon import errors, functions, types
 from telethon.extensions import BinaryReader
 
-from store import payload_hash, record_event, upsert_private
+from store import db_timestamp, payload_hash, record_event, upsert_private
 
 log = logging.getLogger(__name__)
 SCOPE = "common"
@@ -72,16 +72,21 @@ def archived_cursor(store, bot_id):
     return None
 
 
-async def load_cursor(client, store, bot_id):
-    row = store.one("SELECT pts, qts, date FROM cursors WHERE bot_id=? AND scope=?", bot_id, SCOPE)
-    if row:
-        return row["pts"], row["qts"], row["date"]
-    current = await client(functions.updates.GetStateRequest())
-    archived = archived_cursor(store, bot_id)
-    if archived:
-        pts, date = archived
-        return pts, current.qts, date
-    return current.pts, current.qts, int(current.date.timestamp())
+async def load_cursor(client, store, writer, bot_id):
+    lookup = "SELECT pts, qts, date FROM cursors WHERE bot_id=? AND scope=?"
+    row = await asyncio.to_thread(store.one, lookup, bot_id, SCOPE)
+    if row is None:
+        current = await client(functions.updates.GetStateRequest())
+        archived = await asyncio.to_thread(archived_cursor, store, bot_id)
+        pts, date = archived or (current.pts, int(current.date.timestamp()))
+        # A failed first diff must retry from this checkpoint, not a later GetState.
+        # If another puller already saved a cursor, use the one that won the race.
+        await writer.submit(lambda conn: conn.execute("""
+            INSERT INTO cursors (bot_id, scope, pts, qts, date)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT(bot_id, scope) DO NOTHING
+        """, (bot_id, SCOPE, pts, current.qts, date)))
+        row = await asyncio.to_thread(store.one, lookup, bot_id, SCOPE)
+    return row["pts"], row["qts"], row["date"]
 
 
 def store_update(conn, bot_id, update):
@@ -95,7 +100,7 @@ def store_update(conn, bot_id, update):
 
 
 async def pull_once(client, store, writer, bot_id):
-    pts, qts, date = await load_cursor(client, store, bot_id)
+    pts, qts, date = await load_cursor(client, store, writer, bot_id)
     diff = await client(functions.updates.GetDifferenceRequest(
         pts=pts, date=datetime.fromtimestamp(date, timezone.utc), qts=qts,
     ))
@@ -125,8 +130,12 @@ async def pull_once(client, store, writer, bot_id):
         for update in others:
             store_update(conn, bot_id, update)
             if isinstance(update, types.UpdateBotStopped):
-                conn.execute("UPDATE users SET blocked_at = ? WHERE bot_id = ? AND user_id = ?",
-                             (update.date if update.stopped else None, bot_id, str(update.user_id)))
+                # The contact may arrive later through historical import. Its
+                # profile upsert preserves this independently observed state.
+                conn.execute("""
+                    INSERT INTO users (bot_id, user_id, blocked_at) VALUES (?, ?, ?)
+                    ON CONFLICT(bot_id, user_id) DO UPDATE SET blocked_at = excluded.blocked_at
+                """, (bot_id, str(update.user_id), db_timestamp(conn, update.date) if update.stopped else None))
         if gap:
             conn.execute("""
                 INSERT INTO gaps (bot_id, scope, from_pts, to_pts, reason)

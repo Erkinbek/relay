@@ -7,7 +7,7 @@ from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 from history_restore import restore
 from media_backfill import backfill_media
-from message_sync import reconcile
+from message_sync import CURRENT_DELAY, reconcile
 from outbox import run_outbox
 
 log = logging.getLogger(__name__)
@@ -64,20 +64,32 @@ class Listeners:
         failures = 0
         try:
             while True:
-                row = self.store.one("SELECT * FROM bots WHERE id=?", bot_id)
-                if row is None:
-                    return
-                outcome = await self.listen(row)
+                try:
+                    row = await asyncio.to_thread(self.store.one, "SELECT * FROM bots WHERE id=?", bot_id)
+                    if row is None:
+                        return
+                    if row["status"] != "starting":
+                        self.store.status(bot_id, "starting")
+                    outcome = await self.listen(row)
+                except Exception as exc:
+                    # A database outage can also break the status writes in
+                    # listen(). Keep supervising until the store is available.
+                    log.warning("Could not supervise bot %s (%s)", bot_id, type(exc).__name__)
+                    outcome = "failed"
                 if outcome == "fatal":
                     return
                 # A connection that worked starts the wait over; repeated failures wait longer.
                 failures = 0 if outcome == "disconnected" else failures + 1
                 delay = RETRY_DELAYS[min(max(failures - 1, 0), len(RETRY_DELAYS) - 1)]
-                self.store.write("UPDATE bots SET last_error = COALESCE(last_error, '') || ? WHERE id=?",
-                                 f" · {delay} soniyadan keyin qayta ulaniladi", bot_id)
-                self.event(bot_id, "retry", f"{delay} s dan keyin")
+                try:
+                    await asyncio.to_thread(self.store.write, """
+                        UPDATE bots SET status='error', last_error=COALESCE(last_error, 'Botga ulanishda xato') || ?
+                        WHERE id=? AND status<>'stopped'
+                    """, f" · {delay} soniyadan keyin qayta ulaniladi", bot_id)
+                    self.event(bot_id, "retry", f"{delay} s dan keyin")
+                except Exception as exc:
+                    log.warning("Could not record retry for %s (%s)", bot_id, type(exc).__name__)
                 await self.wait_to_retry(bot_id, delay)
-                self.store.status(bot_id, "starting")
         finally:
             if self.tasks.get(bot_id) is asyncio.current_task():
                 self.tasks.pop(bot_id, None)
@@ -119,13 +131,29 @@ class Listeners:
             )
             self.clients[bot_id] = client
             self.store.status(bot_id, "running")
-            workers = [asyncio.create_task(reconcile(client, self.store, self.writer, bot_id)),
-                       asyncio.create_task(restore(client, self.store, bot_id, self.writer)),
-                       asyncio.create_task(backfill_media(client, self.store, self.writer, bot_id)),
-                       asyncio.create_task(run_outbox(client, self.store, self.writer, bot_id,
-                                                      self.wakeups.setdefault(bot_id, asyncio.Event())))]
+            wakeup = self.wakeups.setdefault(bot_id, asyncio.Event())
+            workers = [
+                asyncio.create_task(reconcile(client, self.store, self.writer, bot_id), name="sync"),
+                asyncio.create_task(restore(client, self.store, bot_id, self.writer), name="history"),
+                asyncio.create_task(backfill_media(client, self.store, self.writer, bot_id), name="media"),
+                asyncio.create_task(run_outbox(client, self.store, self.writer, bot_id, wakeup), name="outbox"),
+            ]
             self.event(bot_id, "connected", "pull-only: receive_updates o‘chiq, faqat getDifference")
-            await client.disconnected
+            disconnected = asyncio.ensure_future(client.disconnected)
+            workers.append(disconnected)
+            done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+            if disconnected not in done:
+                worker = next(iter(done))
+                reason = "cancelled" if worker.cancelled() else "exited"
+                if not worker.cancelled() and worker.exception() is not None:
+                    reason = type(worker.exception()).__name__
+                detail = f"{worker.get_name()} vazifasi to‘xtadi ({reason})"
+                log.warning("Bot %s: %s", bot_id, detail)
+                self.store.status(bot_id, "error", detail)
+                self.event(bot_id, "worker_error", detail)
+                return "failed"
+            if not disconnected.cancelled():
+                disconnected.result()
             self.store.status(bot_id, "error", "Telegram bilan aloqa uzildi")
             self.event(bot_id, "disconnected", "Telegram bilan aloqa uzildi")
             return "disconnected"
@@ -140,6 +168,7 @@ class Listeners:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            CURRENT_DELAY.pop(bot_id, None)
             self.clients.pop(bot_id, None)
             try:
                 if client is not None:

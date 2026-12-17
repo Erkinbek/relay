@@ -11,6 +11,7 @@ import logging
 import secrets
 import time
 
+import psycopg
 from telethon import errors, functions
 from telethon.tl import types as tl
 from telethon.tl.types import InputPeerUser
@@ -32,6 +33,10 @@ def waiter(outbox_id):
     future = asyncio.get_running_loop().create_future()
     _waiters[outbox_id] = future
     return future
+
+
+def discard_waiter(outbox_id):
+    _waiters.pop(outbox_id, None)
 
 
 def _resolve(outbox_id, message_id=None, error=None):
@@ -97,7 +102,7 @@ async def _idle(event, timeout):
 async def _send(client, store, writer, bot_id, row, limiter, sleep, clock):
     """Returns False after a FloodWait, so the caller reads the queue again."""
     await limiter.acquire()
-    current = store.one("SELECT status FROM outbox WHERE id=?", row["id"])
+    current = await asyncio.to_thread(store.one, "SELECT status FROM outbox WHERE id=?", row["id"])
     if not current or current["status"] != "queued":
         return True
     try:
@@ -106,7 +111,7 @@ async def _send(client, store, writer, bot_id, row, limiter, sleep, clock):
             candidate = secrets.randbits(63) or 1
             await writer.submit(lambda c: c.execute(
                 "UPDATE outbox SET random_id=COALESCE(random_id, ?) WHERE id=?", (candidate, row["id"])))
-            persisted = store.one("SELECT status, random_id FROM outbox WHERE id=?", row["id"])
+            persisted = await asyncio.to_thread(store.one, "SELECT status, random_id FROM outbox WHERE id=?", row["id"])
             if not persisted or persisted["status"] != "queued":
                 return True
             random_id = persisted["random_id"]
@@ -118,7 +123,8 @@ async def _send(client, store, writer, bot_id, row, limiter, sleep, clock):
         await writer.submit(lambda c: record_event(c, bot_id, "flood_wait", f"{exc.seconds} s"))
         await sleep(exc.seconds)
         return False
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, psycopg.OperationalError, psycopg.InterfaceError):
+        # Database unavailability is not a failed Telegram delivery attempt.
         raise
     except PERMANENT as exc:
         name = type(exc).__name__
@@ -165,7 +171,7 @@ async def run_outbox(client, store, writer, bot_id, wakeup, sleep=asyncio.sleep,
                      limiter=None, clock=time.time):
     limiter = limiter or RateLimiter(LIMIT_PER_SECOND)
     while True:
-        rows = store.all("""
+        rows = await asyncio.to_thread(store.all, """
             SELECT o.id, o.user_id, o.text, o.attempts, o.random_id, u.access_hash
             FROM outbox AS o LEFT JOIN users AS u ON u.bot_id = o.bot_id AND u.user_id = o.user_id
             WHERE o.bot_id = ? AND o.status = 'queued' AND o.not_before <= ?
