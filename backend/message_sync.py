@@ -126,7 +126,7 @@ async def pull_once(client, store, writer, bot_id):
             store_update(conn, bot_id, update)
             if isinstance(update, types.UpdateBotStopped):
                 conn.execute("UPDATE users SET blocked_at = ? WHERE bot_id = ? AND user_id = ?",
-                             (update.date.isoformat() if update.stopped else None, bot_id, str(update.user_id)))
+                             (update.date if update.stopped else None, bot_id, str(update.user_id)))
         if gap:
             conn.execute("""
                 INSERT INTO gaps (bot_id, scope, from_pts, to_pts, reason)

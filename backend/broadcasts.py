@@ -73,8 +73,8 @@ async def create(request: Request, data: NewBroadcast):
         raise HTTPException(400, "Tanlangan auditoriyada qabul qiluvchi yo‘q")
     with store.db:
         campaign = store.db.execute(
-            "INSERT INTO campaigns (bot_id, text, audience_json) VALUES (?, ?, ?)",
-            (data.bot, data.text, data.audience.model_dump_json())).lastrowid
+            "INSERT INTO campaigns (bot_id, text, audience_json) VALUES (?, ?, ?) RETURNING id",
+            (data.bot, data.text, data.audience.model_dump_json())).fetchone()[0]
         total = store.db.execute(f"""
             INSERT INTO outbox (bot_id, user_id, text, campaign_id)
             SELECT u.bot_id, u.user_id, ?, ? FROM users AS u WHERE {where} ORDER BY u.user_id
@@ -88,12 +88,14 @@ async def create(request: Request, data: NewBroadcast):
 async def listing(request: Request):
     rows = request.app.state.store.all("""
         SELECT c.id, c.bot_id, b.name AS bot_name, c.text, c.total, c.cancelled, c.created_at, c.audience_json,
-               COALESCE(SUM(o.status = 'sent'), 0) AS sent, COALESCE(SUM(o.status = 'failed'), 0) AS failed,
-               COALESCE(SUM(o.status = 'queued'), 0) AS queued, COALESCE(SUM(o.status = 'cancelled'), 0) AS cancelled_count,
+               COUNT(o.id) FILTER (WHERE o.status = 'sent') AS sent,
+               COUNT(o.id) FILTER (WHERE o.status = 'failed') AS failed,
+               COUNT(o.id) FILTER (WHERE o.status = 'queued') AS queued,
+               COUNT(o.id) FILTER (WHERE o.status = 'cancelled') AS cancelled_count,
                MAX(o.sent_at) AS last_sent_at
         FROM campaigns AS c JOIN bots AS b ON b.id = c.bot_id
         LEFT JOIN outbox AS o ON o.campaign_id = c.id
-        GROUP BY c.id ORDER BY c.id DESC LIMIT 50
+        GROUP BY c.id, b.name ORDER BY c.id DESC LIMIT 50
     """)
     for row in rows:
         row["status"] = "cancelled" if row["cancelled"] else ("done" if row["queued"] == 0 else "running")

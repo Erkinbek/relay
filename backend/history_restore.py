@@ -18,7 +18,7 @@ def begin(store, bot_id):
     row = status(store, bot_id)
     if row is None:
         upper = store.one("""
-            SELECT MAX(CAST(message_id AS INTEGER)) AS upper FROM messages WHERE bot_id=?
+            SELECT MAX(CAST(message_id AS BIGINT)) AS upper FROM messages WHERE bot_id=?
         """, bot_id)["upper"]
         if not upper:
             raise ValueError("Avval botga bitta shaxsiy xabar yuboring. Tiklash uchun xabar ID’si kerak.")

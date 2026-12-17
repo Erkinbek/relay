@@ -11,7 +11,7 @@ router = APIRouter()
 LAST_MESSAGE = """
     SELECT r.id FROM messages AS r
     WHERE r.bot_id = u.bot_id AND r.user_id = u.user_id
-    ORDER BY datetime(r.received_at) DESC, CAST(r.message_id AS INTEGER) DESC LIMIT 1
+    ORDER BY datetime(r.received_at) DESC, CAST(r.message_id AS BIGINT) DESC LIMIT 1
 """
 # A conversation needs an answer when the user wrote last, it is not marked resolved since,
 # and it is recent: a question left for weeks is history, not work.
@@ -75,7 +75,8 @@ async def overview(request: Request, hours: int = Query(24, ge=1, le=168), bot: 
     """, since, bot, bot)["n"]
     activity = store.all("""
         SELECT strftime('%Y-%m-%dT%H:00:00Z', received_at) AS hour,
-               SUM(direction = 'in') AS inn, SUM(direction = 'out') AS out
+               COUNT(*) FILTER (WHERE direction = 'in') AS inn,
+               COUNT(*) FILTER (WHERE direction = 'out') AS "out"
         FROM messages WHERE datetime(received_at) >= datetime('now', ?) AND (? IS NULL OR bot_id = ?)
         GROUP BY hour ORDER BY hour
     """, since, bot, bot)
@@ -164,7 +165,8 @@ async def users(request: Request, bot: str | None = None, q: str | None = Query(
         params.append(f"%{q.strip().lower()}%")
     people = f"""
         SELECT u.user_id, MAX(u.username) AS username, MAX(u.first_name) AS first_name,
-               MAX(u.last_name) AS last_name, MIN(u.blocked_at IS NOT NULL) AS blocked
+               MAX(u.last_name) AS last_name,
+               MIN(CASE WHEN u.blocked_at IS NOT NULL THEN 1 ELSE 0 END) AS blocked
         FROM users AS u WHERE {' AND '.join(where)} GROUP BY u.user_id
         {'HAVING blocked = ?' if blocked is not None else ''}
     """

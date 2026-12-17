@@ -10,6 +10,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from dotenv import load_dotenv
+import psycopg
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,7 +44,13 @@ async def lifespan(application):
     if len(key) != 32 or not admin_key:
         raise RuntimeError("Backend konfiguratsiyasini backend/.env faylida tekshiring")
 
-    store = Store(BASE / os.environ.get("DB_FILE", "data.sqlite"))
+    database_url = os.getenv("DATABASE_URL")
+    if database_url:
+        store = Store(database_url)
+    elif "DB_FILE" in os.environ:  # Backwards-compatible SQLite override for existing installs/tests.
+        store = Store(BASE / os.environ["DB_FILE"])
+    else:
+        store = Store("postgresql://relay:relay@localhost:5432/relay")
     writer = Writer(store.open_writer())
     writer_task = asyncio.create_task(writer.run())
     listeners = Listeners(store, telegram_id, telegram_hash, key, writer=writer)
@@ -59,7 +66,9 @@ async def lifespan(application):
     try:
         for row in store.all("SELECT id, token_enc FROM bots WHERE telegram_id IS NULL"):
             bot_id = listeners.unseal(row["token_enc"]).split(":", 1)[0]
-            store.write("UPDATE OR IGNORE bots SET telegram_id=? WHERE id=?", bot_id, row["id"])
+            store.write("""UPDATE bots SET telegram_id=? WHERE id=?
+                         AND NOT EXISTS (SELECT 1 FROM bots WHERE telegram_id=? AND id<>?)""",
+                        bot_id, row["id"], bot_id, row["id"])
         # A bot that was in error when the service stopped is retried too; only a stop by the admin sticks.
         for row in store.all("SELECT * FROM bots WHERE status IN ('running', 'starting', 'error')"):
             listeners.start(row)
@@ -183,7 +192,7 @@ async def add_bot(data: NewBot):
             "INSERT INTO bots (id, name, token_enc, telegram_id) VALUES (?, ?, ?, ?)",
             bot_id, data.name, listeners.seal(data.token), telegram_id,
         )
-    except sqlite3.IntegrityError:
+    except (sqlite3.IntegrityError, psycopg.IntegrityError):
         raise HTTPException(409, "Bu bot allaqachon qo‘shilgan") from None
     listeners.start(get_bot(bot_id))
     return dict(store.one(f"SELECT {BOT_COLUMNS} FROM bots WHERE id=?", bot_id))
@@ -259,7 +268,7 @@ async def users(bot_id: str):
         LEFT JOIN messages AS m ON m.id = (
             SELECT recent.id FROM messages AS recent
             WHERE recent.bot_id=u.bot_id AND recent.user_id=u.user_id
-            ORDER BY recent.received_at DESC, CAST(recent.message_id AS INTEGER) DESC LIMIT 1
+            ORDER BY recent.received_at DESC, CAST(recent.message_id AS BIGINT) DESC LIMIT 1
         )
         WHERE u.bot_id=? ORDER BY COALESCE(m.received_at, u.updated_at) DESC, u.user_id
     """, bot_id)
@@ -272,8 +281,8 @@ async def messages(bot_id: str, userId: str | None = None, limit: int = Query(10
     return app.state.store.all("""
         SELECT id, user_id, message_id, text, received_at, direction, media_type, sender, media_json FROM messages
         WHERE bot_id=? AND (? IS NULL OR user_id=?)
-          AND (? IS NULL OR CAST(message_id AS INTEGER) < ?)
-        ORDER BY received_at DESC, CAST(message_id AS INTEGER) DESC LIMIT ?
+          AND (? IS NULL OR CAST(message_id AS BIGINT) < ?)
+        ORDER BY received_at DESC, CAST(message_id AS BIGINT) DESC LIMIT ?
     """, bot_id, userId, userId, before, before, limit)
 
 
@@ -353,8 +362,10 @@ async def send(bot_id: str, data: Outgoing):
     if not client or not client.is_connected():
         raise HTTPException(409, "Bot Telegram’ga ulanmagan")
     with store.db:
-        outbox_id = store.db.execute("INSERT INTO outbox (bot_id, user_id, text) VALUES (?, ?, ?)",
-                                     (bot_id, data.userId, data.text)).lastrowid
+        outbox_id = store.db.execute(
+            "INSERT INTO outbox (bot_id, user_id, text) VALUES (?, ?, ?) RETURNING id",
+            (bot_id, data.userId, data.text),
+        ).fetchone()[0]
     future = outbox.waiter(outbox_id)
     app.state.listeners.wake(bot_id)
     try:

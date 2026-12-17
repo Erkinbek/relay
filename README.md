@@ -27,6 +27,7 @@ Python 3.11+ va Node.js 22+ kerak.
 python3 -m venv .venv
 .venv/bin/python -m pip install -r backend/requirements.txt
 cp .env.example backend/.env
+docker compose up -d postgres
 npm install
 ```
 
@@ -37,6 +38,10 @@ npm install
 - `ENCRYPTION_KEY` — `.venv/bin/python -c 'import secrets; print(secrets.token_hex(32))'`
   (bot tokenlari va sessiyalar shu kalit bilan AES-256-GCM’da shifrlanadi; yo‘qotsangiz bazani ochib bo‘lmaydi)
 - `ADMIN_API_KEY` — panelga kirish kaliti, uzun tasodifiy qator
+- `DATABASE_URL` — PostgreSQL manzili (`.env.example` dagi lokal Docker bazasi sozlamasi)
+
+Oldingi `backend/.env` faylida `DB_FILE` bo‘lsa, PostgreSQL’ga o‘tishda uni olib tashlab,
+`DATABASE_URL` qatorini kiriting.
 
 ## Ishga tushirish
 
@@ -44,6 +49,23 @@ npm install
 .venv/bin/python backend/app.py   # backend, 127.0.0.1:3001
 npm run dev                       # panel, http://localhost:5173
 ```
+
+PostgreSQL ma’lumotlari Docker volume’da saqlanadi. Bazani to‘xtatish uchun `docker compose down`,
+volume’ni o‘chirmasdan xizmatni to‘xtatadi.
+
+### SQLite bazasini ko‘chirish
+
+Eski SQLite bazasi bo‘lsa, Relay’ni to‘xtatib, PostgreSQL’ni ishga tushiring va yangi driver’ni o‘rnating.
+Migratsiya manba SQLite faylini o‘qiydi; PostgreSQL’dagi mos jadvallar bo‘sh bo‘lishi kerak:
+
+```sh
+docker compose up -d postgres
+.venv/bin/python -m pip install -r backend/requirements.txt
+.venv/bin/python backend/migrate_sqlite_to_postgres.py backend/data.sqlite \
+  --database-url postgresql://relay:relay@localhost:5432/relay
+```
+
+SQLite faylingiz boshqa joyda bo‘lsa, buyruqdagi `backend/data.sqlite` yo‘lini almashtiring.
 
 macOS’da ikkalasini qayta ishga tushirish uchun `restart-relay.command` ni ikki marta bosing
 (loglar: `backend/relay.log`, `frontend/vite.log`).
