@@ -49,7 +49,8 @@ export function Events({ apiKey, bots, openThread }: Props) {
   async function loadOlder() {
     const last = rows[rows.length - 1];
     if (!last) return;
-    const more = await request<RelayEvent[]>(apiKey, '/events?limit=100&before=' + encodeURIComponent(last.at) + '&' + params);
+    const cursor = new URLSearchParams({ before: last.at, before_id: String(last.id), before_source: last.source });
+    const more = await request<RelayEvent[]>(apiKey, '/events?limit=100&' + cursor + '&' + params);
     setOlder(prev => [...prev, ...more]);
   }
 

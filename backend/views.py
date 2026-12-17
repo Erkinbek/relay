@@ -26,6 +26,21 @@ def db(request):
 
 def latency(store, since, bot=None):
     """Seconds from Telegram's send time to the moment Relay stored the message."""
+    if store.is_postgres:
+        row = store.one("""
+            SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY seconds) AS median,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY seconds) AS p95
+            FROM (
+                SELECT EXTRACT(EPOCH FROM (collected_at - received_at))::double precision AS seconds
+                FROM messages
+                WHERE collected_at IS NOT NULL AND received_at >= CURRENT_TIMESTAMP + ?::interval
+                  AND (? IS NULL OR bot_id = ?)
+            ) AS samples
+            WHERE seconds BETWEEN 0 AND 86400
+        """, since, bot, bot)
+        if row["median"] is None:
+            return None, None
+        return round(row["median"], 1), round(row["p95"], 1)
     rows = store.all("""
         SELECT (julianday(collected_at) - julianday(received_at)) * 86400 AS s FROM messages
         WHERE collected_at IS NOT NULL AND datetime(received_at) >= datetime('now', ?)
@@ -80,9 +95,38 @@ async def overview(request: Request, hours: int = Query(24, ge=1, le=168), bot: 
         FROM messages WHERE datetime(received_at) >= datetime('now', ?) AND (? IS NULL OR bot_id = ?)
         GROUP BY hour ORDER BY hour
     """, since, bot, bot)
-    median, p95 = latency(store, since, bot)
-    for b in bots:
-        b["latency_median"], b["latency_p95"] = latency(store, since, b["id"])
+    if store.is_postgres:
+        median, p95 = None, None
+        bot_by_id = {b["id"]: b for b in bots}
+        by_bot = store.all("""
+            WITH samples AS (
+                SELECT bot_id, EXTRACT(EPOCH FROM (collected_at - received_at))::double precision AS seconds
+                FROM messages
+                WHERE collected_at IS NOT NULL AND received_at >= CURRENT_TIMESTAMP + ?::interval
+                  AND (? IS NULL OR bot_id = ?)
+            )
+            SELECT bot_id, GROUPING(bot_id) AS total_row,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY seconds) AS median,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY seconds) AS p95
+            FROM samples WHERE seconds BETWEEN 0 AND 86400
+            GROUP BY GROUPING SETS ((bot_id), ())
+        """, since, bot, bot)
+        for row in by_bot:
+            if row["total_row"]:
+                if row["median"] is not None:
+                    median, p95 = round(row["median"], 1), round(row["p95"], 1)
+                continue
+            metric = (round(row["median"], 1), round(row["p95"], 1)) if row["median"] is not None else (None, None)
+            if row["bot_id"] in bot_by_id:
+                bot_by_id[row["bot_id"]]["latency_median"] = metric[0]
+                bot_by_id[row["bot_id"]]["latency_p95"] = metric[1]
+        for b in bots:
+            b.setdefault("latency_median", None)
+            b.setdefault("latency_p95", None)
+    else:
+        median, p95 = latency(store, since, bot)
+        for b in bots:
+            b["latency_median"], b["latency_p95"] = latency(store, since, b["id"])
     return {
         "totals": {
             "messages": sum(b["messages"] for b in bots),
@@ -168,7 +212,7 @@ async def users(request: Request, bot: str | None = None, q: str | None = Query(
                MAX(u.last_name) AS last_name,
                MIN(CASE WHEN u.blocked_at IS NOT NULL THEN 1 ELSE 0 END) AS blocked
         FROM users AS u WHERE {' AND '.join(where)} GROUP BY u.user_id
-        {'HAVING blocked = ?' if blocked is not None else ''}
+        {'HAVING MIN(CASE WHEN u.blocked_at IS NOT NULL THEN 1 ELSE 0 END) = ?' if blocked is not None else ''}
     """
     if blocked is not None:
         params.append(int(blocked))
@@ -277,7 +321,9 @@ async def set_note(request: Request, user_id: str, data: Note):
 @router.get("/events")
 async def events(request: Request, bot: str | None = None, kind: str | None = Query(None, max_length=64),
                  dir: str | None = Query(None, pattern="^(in|out)$"), q: str | None = Query(None, max_length=100),
-                 before: str | None = Query(None, max_length=32), limit: int = Query(100, ge=1, le=500)):
+                 before_source: str | None = Query(None, pattern="^(message|update|gap)$"),
+                 before_id: int | None = Query(None, ge=1), before: str | None = Query(None, max_length=40),
+                 limit: int = Query(100, ge=1, le=500)):
     needle = f"%{q.strip().lower()}%" if q and q.strip() else None
     return db(request).all("""
         SELECT * FROM (
@@ -303,12 +349,14 @@ async def events(request: Request, bot: str | None = None, kind: str | None = Qu
                    'pts ' || g.from_pts || '–' || g.to_pts || ' · ' || g.reason, NULL, NULL, NULL, NULL, NULL, NULL
             FROM gaps AS g JOIN bots AS b ON b.id = g.bot_id
         )
-        WHERE (? IS NULL OR bot_id = ?) AND (? IS NULL OR kind = ?) AND (? IS NULL OR at < ?)
+        WHERE (? IS NULL OR bot_id = ?) AND (? IS NULL OR kind = ?)
+          AND (? IS NULL OR at < ? OR (at = ? AND (id, source) < (?, ?)))
           AND (? IS NULL OR direction = ?)
           AND (? IS NULL OR lower(COALESCE(text, '') || ' ' || COALESCE(user_name, '') || ' '
                                   || COALESCE(username, '') || ' ' || COALESCE(user_id, '')) LIKE ?)
-        ORDER BY at DESC, id DESC LIMIT ?
-    """, bot, bot, kind, kind, before, before, dir, dir, needle, needle, limit)
+        ORDER BY at DESC, id DESC, source DESC LIMIT ?
+    """, bot, bot, kind, kind, before, before, before, before_id, before_source,
+         dir, dir, needle, needle, limit)
 
 
 @router.get("/bots/{bot_id}/health")

@@ -18,7 +18,7 @@ export function Users({ apiKey, bots, initialQuery, openThread, compose }: Props
   const [query, setQuery] = useState(initialQuery);
   const [bot, setBot] = useState('');
   const [tag, setTag] = useState('');
-  const [state, setState] = useState<'' | 'active' | 'blocked'>('');
+  const [state, setState] = useState<'' | 'unblocked' | 'blocked'>('');
   const [limit, setLimit] = useState(PAGE);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [open, setOpen] = useState<string | null>(null);
@@ -41,7 +41,8 @@ export function Users({ apiKey, bots, initialQuery, openThread, compose }: Props
   const allPicked = rows.length > 0 && rows.every(r => picked.has(r.user_id));
   const toggle = (id: string) => setPicked(prev => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
   const pickedRows = rows.filter(r => picked.has(r.user_id));
-  const sendBot = bot || pickedRows[0]?.bots[0]?.bot_id || bots[0]?.id || '';
+  const sendBot = bot || pickedRows.flatMap(user => user.bots).find(item => !item.blocked)?.bot_id || bots[0]?.id || '';
+  const sendableProfileBot = profile.data?.bots.find(item => !item.blocked);
 
   return <div className={'users' + (open ? ' with-drawer' : '')}>
     <div className="page">
@@ -59,7 +60,7 @@ export function Users({ apiKey, bots, initialQuery, openThread, compose }: Props
             <option value="">Teg: hammasi</option>{tags.data?.map(t => <option key={t.tag} value={t.tag}>{t.tag} · {t.users}</option>)}</select></label>
         <label className="select-wrap"><span className="sr-only">Holat</span>
           <select value={state} onChange={e => setState(e.target.value as typeof state)}>
-            <option value="">Holat: hammasi</option><option value="active">Faol</option><option value="blocked">Botni bloklagan</option></select></label>
+            <option value="">Holat: hammasi</option><option value="unblocked">Bot bloklamagan</option><option value="blocked">Botni bloklagan</option></select></label>
       </div>
       {page.error && <p role="alert" className="error">{page.error}</p>}
       {picked.size > 0 && <div className="selection-bar">
@@ -83,7 +84,7 @@ export function Users({ apiKey, bots, initialQuery, openThread, compose }: Props
             <td className="num">{n(u.messages)}</td>
             <td className="num muted">{u.last_seen ? dayLabel(dateOf(u.last_seen)) + (dayLabel(dateOf(u.last_seen)) === 'Bugun' ? ' ' + timeOf(dateOf(u.last_seen)) : '') : '—'}</td>
             <td>{u.tags.length ? <span className="chips-static">{u.tags.map(t => <span key={t} className="chip tag">{t}</span>)}</span> : <span className="subtle">—</span>}</td>
-            <td>{u.blocked ? <span className="state error">Bloklagan</span> : <span className="state running">Faol</span>}</td>
+            <td>{u.blocked ? <span className="state error">Bloklagan</span> : <span className="state running">Bloklamagan</span>}</td>
           </tr>)}</tbody>
         </table>
         {!page.data && <SkeletonRows rows={8}/>}
@@ -114,7 +115,7 @@ export function Users({ apiKey, bots, initialQuery, openThread, compose }: Props
           <NoteEditor apiKey={apiKey} userId={open} note={profile.data.note}/></div>
         <div className="drawer-actions">
           {profile.data.bots[0] && <button className="primary" onClick={() => openThread({ bot: profile.data!.bots[0].bot_id, user: open })}><MessageCircle size={15}/> Suhbatni ochish</button>}
-          {profile.data.bots[0] && <button className="quiet" onClick={() => compose(profile.data!.bots[0].bot_id, [{ user_id: open, name: personName(profile.data!) }])}><Send size={14}/> Xabar yuborish</button>}
+          {sendableProfileBot && <button className="quiet" onClick={() => compose(sendableProfileBot.bot_id, [{ user_id: open, name: personName(profile.data!) }])}><Send size={14}/> Xabar yuborish</button>}
         </div>
       </> : <p className="muted">{profile.error || 'Yuklanmoqda…'}</p>}
     </aside>}

@@ -6,6 +6,9 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+import psycopg
+from psycopg import sql
+
 from store import Store
 
 TABLES = (
@@ -32,6 +35,23 @@ def normalize_value(column, value):
     return value
 
 
+def assert_target_empty(database_url):
+    """Refuse populated target tables before Store initialization can migrate them."""
+    with psycopg.connect(database_url) as connection:
+        existing = connection.execute("""
+            SELECT table_schema, table_name
+            FROM information_schema.tables
+            WHERE table_schema = ANY(current_schemas(false))
+              AND table_name = ANY(%s)
+        """, (list(TABLES),)).fetchall()
+        for schema, table in existing:
+            count = connection.execute(
+                sql.SQL("SELECT COUNT(*) FROM {}.{}").format(sql.Identifier(schema), sql.Identifier(table))
+            ).fetchone()[0]
+            if count:
+                raise RuntimeError(f"PostgreSQL'dagi {table} jadvali bo'sh emas; migratsiya bekor qilindi.")
+
+
 def migrate(source_path, database_url):
     source_path = Path(source_path)
     if not source_path.is_file():
@@ -39,8 +59,10 @@ def migrate(source_path, database_url):
 
     source = sqlite3.connect(source_path)
     source.row_factory = sqlite3.Row
-    target = Store(database_url)
+    target = None
     try:
+        assert_target_empty(database_url)
+        target = Store(database_url)
         for table in TABLES:
             existing = target.one(f"SELECT COUNT(*) AS n FROM {table}")["n"]
             if existing:
@@ -101,7 +123,8 @@ def migrate(source_path, database_url):
         return counts
     finally:
         source.close()
-        target.db.close()
+        if target is not None:
+            target.db.close()
 
 
 if __name__ == "__main__":
