@@ -88,6 +88,9 @@ class HybridRow(Mapping):
 
 
 def postgres_row_factory(cursor):
+    # psycopg also calls the row factory for DDL and writes without RETURNING.
+    if cursor.description is None:
+        return tuple
     names = [column.name for column in cursor.description]
     return lambda values: HybridRow(names, values)
 
@@ -391,7 +394,7 @@ class Store:
         # earlier Relay build.
         rows = self.db.execute("SELECT id, payload FROM updates WHERE payload_hash IS NULL").fetchall()
         for row in rows:
-            self.db.execute("UPDATE updates SET payload_hash=? WHERE id=?", payload_hash(row["payload"]), row["id"])
+            self.db.execute("UPDATE updates SET payload_hash=? WHERE id=?", (payload_hash(row["payload"]), row["id"]))
         self.db.execute("""DELETE FROM updates WHERE id NOT IN (
             SELECT MIN(id) FROM updates GROUP BY bot_id, payload_hash
         )""")
