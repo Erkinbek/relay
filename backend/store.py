@@ -45,7 +45,7 @@ def db_timestamp(conn, value):
     return value.isoformat(" ") if value is not None and isinstance(conn, sqlite3.Connection) else value
 
 
-def upsert_message(conn, bot_id, user_id, message, direction, sender=None):
+def message_values(conn, bot_id, user_id, message, direction, sender=None):
     if isinstance(message, types.MessageService):
         media = "service"
     else:
@@ -53,16 +53,22 @@ def upsert_message(conn, bot_id, user_id, message, direction, sender=None):
     details = describe(message)
     details = json.dumps(details, ensure_ascii=False, default=str) if details else None
     sender = sender or ("bot" if direction == "out" else "user")
-    conn.execute(MESSAGE_UPSERT, (bot_id, user_id, user_id, str(message.id), getattr(message, "message", None) or "",
-                                  db_timestamp(conn, message.date), direction, media, sender, details))
+    return (bot_id, user_id, user_id, str(message.id), getattr(message, "message", None) or "",
+            db_timestamp(conn, message.date), direction, media, sender, details)
+
+
+def upsert_message(conn, bot_id, user_id, message, direction, sender=None):
+    conn.execute(MESSAGE_UPSERT, message_values(conn, bot_id, user_id, message, direction, sender))
+
+
+def user_values(bot_id, user_id, user, access_hash):
+    return (bot_id, user_id, getattr(user, "username", None), getattr(user, "first_name", None),
+            getattr(user, "last_name", None), str(access_hash) if access_hash is not None else None)
 
 
 def upsert_private(conn, bot_id, user_id, user, access_hash, message, sender=None):
     known = user is not None
-    conn.execute(USER_UPSERT, (bot_id, user_id, getattr(user, "username", None),
-                               getattr(user, "first_name", None), getattr(user, "last_name", None),
-                               str(access_hash) if access_hash is not None else None,
-                               known, known, known))
+    conn.execute(USER_UPSERT, (*user_values(bot_id, user_id, user, access_hash), known, known, known))
     upsert_message(conn, bot_id, user_id, message, "out" if message.out else "in", sender)
 
 
@@ -102,16 +108,20 @@ def postgres_row_factory(cursor):
     return lambda values: HybridRow(names, values)
 
 
+def postgres_pool(dsn, *, min_size=1, max_size=8):
+    return ConnectionPool(
+        dsn, min_size=min_size, max_size=max_size, timeout=4, open=True,
+        kwargs={"autocommit": True, "row_factory": postgres_row_factory, "connect_timeout": 3},
+        check=ConnectionPool.check_connection,
+    )
+
+
 class PostgresConnection:
     """Borrow a healthy session per operation, pin it for a synchronous transaction."""
 
     def __init__(self, dsn, pool=None):
         self._owns_pool = pool is None
-        self.pool = pool or ConnectionPool(
-            dsn, min_size=1, max_size=8, timeout=4, open=True,
-            kwargs={"autocommit": True, "row_factory": postgres_row_factory, "connect_timeout": 3},
-            check=ConnectionPool.check_connection,
-        )
+        self.pool = pool if pool is not None else postgres_pool(dsn)
         self._local = threading.local()
 
     def _borrow(self):
@@ -271,7 +281,7 @@ class Store:
             self.add_column("outbox", "request_id", "TEXT")
             self.add_column("campaigns", "request_id", "TEXT")
             self.add_column("campaigns", "audience_version", "TEXT")
-            self._request_indexes()
+            self._additional_indexes()
             self.add_column("updates", "payload_json", "TEXT")
             # Update dedupe used to compare every stored payload of the bot, so each insert got
             # slower as the table grew. A hash with a unique index makes it one index lookup.
@@ -432,7 +442,7 @@ class Store:
         ):
             self.db.execute(statement)
 
-        self._request_indexes()
+        self._additional_indexes()
         self.db.execute("""CREATE INDEX IF NOT EXISTS messages_thread_order
                            ON messages(bot_id, user_id, (message_id::bigint) DESC)""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS messages_first_incoming
@@ -452,7 +462,9 @@ class Store:
                            SELECT bot_id, 'common', pts, qts, date FROM message_cursor
                            ON CONFLICT DO NOTHING""")
 
-    def _request_indexes(self):
+    def _additional_indexes(self):
+        self.db.execute("""CREATE INDEX IF NOT EXISTS pending_media ON messages(bot_id, id DESC)
+                           WHERE media_type IS NOT NULL AND media_json IS NULL""")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS outbox_request ON outbox(request_id)")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS campaigns_request ON campaigns(request_id)")
 
@@ -478,9 +490,9 @@ class Store:
             return True
         return False
 
-    def open_writer(self):
+    def open_writer(self, *, pool=None):
         if self.is_postgres:
-            return PostgresConnection(self.path, pool=self.db.pool)
+            return PostgresConnection(self.path, pool=self.db.pool if pool is None else pool)
         return connect(self.path, check_same_thread=False)
 
     @contextmanager

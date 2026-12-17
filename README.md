@@ -11,13 +11,30 @@ faqat *tortib oladi* va hech narsani “yeb qo‘ymaydi”.
 - Ma’lumot `updates.getDifference` orqali o‘z kursori (`pts`) bilan olinadi. `pts` botning barcha
   sessiyalari uchun bitta ketma-ketlik, shuning uchun push qaysi sessiyaga ketganidan qat’i nazar
   hammasi qaytariladi — botning o‘z javoblari ham.
-- Xabarlar, bo‘shliqlar va kursor bitta tranzaksiyada, yagona yozuvchi (`writer.py`) orqali yoziladi:
-  kursor saqlanmagan ma’lumotdan oldinga o‘tmaydi, qayta ishga tushganda hech narsa yo‘qolmaydi.
+- Har bir botning ikkita yozish navbati bor. Birida jonli xabarlar va javoblar, ikkinchisida
+  eski tarix va media ma’lumotlari yoziladi. Yangi xabarlar, bo‘shliqlar va `pts` kursori
+  bir tranzaksiyada saqlanadi.
 - Telegram qaytarib bera olmagan oraliqlar (`DifferenceTooLong`) `gaps` jadvaliga yoziladi va panelda ko‘rinadi.
 - Barcha xabar turlari (rasm, video, ovoz, stiker, fayl, kontakt, joylashuv, so‘rovnoma, xizmat
   xabarlari…) tafsilotlari bilan saqlanadi. Fayllarning o‘zi saqlanmaydi — panel ularni kerak bo‘lganda Telegram’dan oladi.
 
 Batafsil: [`docs/2026-12-15-relay-dizayn.md`](docs/2026-12-15-relay-dizayn.md).
+
+## Bir nechta bot tarixini tiklash
+
+Har bir botda “Tarixni tiklash”ni alohida bosish mumkin. Botlar Telegram’dan bir vaqtda
+200 tagacha xabar ID’sini so‘raydi. Har biri paketni saqlagach bir soniya kutadi.
+Pauzadan keyin o‘sha bot saqlangan joyidan davom etadi.
+
+Bitta Relay jarayoni PostgreSQL’da jonli yozuvlar uchun 4 tagacha va tarix hamda media
+uchun yana 4 tagacha ulanish ishlatadi. API va boshqa so‘rovlar uchun 8 tagacha ulanish bor.
+Jami ko‘pi bilan 16 ta ulanish kerak bo‘ladi. Har bir bot uchun doimiy ulanish ochilmaydi.
+To‘rttadan ortiq botda ham tiklashni boshlash mumkin. Bo‘sh joy kutayotgan tarix paketlari
+jonli yozuvlar uchun ajratilgan ulanishlarni egallamaydi.
+
+Protsessor, disk va tarmoq umumiy. Bir xil qatorga yozuvlar to‘qnashsa, tarixni tiklash
+qisqa tanaffus bilan shu paketni qayta sinaydi. SQLite bir vaqtda faqat bitta yozuv
+tranzaksiyasini bajaradi.
 
 ## O‘rnatish
 

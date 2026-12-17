@@ -6,7 +6,8 @@ import time
 import psycopg
 from telethon import errors, functions, types
 
-from message_sync import save_private
+from message_sync import private_contact
+from store import PostgresConnection, message_values, user_values
 
 log = logging.getLogger(__name__)
 
@@ -25,9 +26,11 @@ def begin(store, bot_id):
             raise ValueError("Avval botga bitta shaxsiy xabar yuboring. Tiklash uchun xabar ID’si kerak.")
         store.write("""
             INSERT INTO history_restore(bot_id, upper_id, next_id, state) VALUES (?, ?, ?, 'running')
+            ON CONFLICT(bot_id) DO NOTHING
         """, bot_id, upper, upper)
     elif row["state"] in ("paused", "error"):
-        store.write("UPDATE history_restore SET state='running', error=NULL WHERE bot_id=?", bot_id)
+        store.write("""UPDATE history_restore SET state='running', error=NULL
+                       WHERE bot_id=? AND state IN ('paused', 'error')""", bot_id)
     return status(store, bot_id)
 
 
@@ -39,7 +42,43 @@ def pause(store, bot_id):
     return status(store, bot_id)
 
 
+def insert_contacts(conn, bot_id, user_ids, contacts):
+    # Live delivery writes the contact before the message. Keep that order and
+    # avoid taking update locks on every active user touched by an old page.
+    rows = [user_values(bot_id, uid, *private_contact(int(uid), contacts.get(int(uid))))
+            for uid in sorted(user_ids)]
+    values = ",".join(["(?,?,?,?,?,?)"] * len(rows))
+    inserted = conn.execute(f"""
+        INSERT INTO users(bot_id, user_id, username, first_name, last_name, access_hash)
+        VALUES {values} ON CONFLICT(bot_id, user_id) DO NOTHING RETURNING user_id
+    """, tuple(value for row in rows for value in row))
+    added = {row[0] for row in inserted}
+
+    # An earlier block event may have created an empty contact. Fill gaps only:
+    # a concurrent live profile, its access hash and blocked flag must survive.
+    partial = [row for row in rows if row[1] not in added and any(row[2:])]
+    if partial:
+        values = ",".join(["(?,?,?,?,?,?)"] * len(partial))
+        conn.execute(f"""
+            WITH incoming(bot_id, user_id, username, first_name, last_name, access_hash) AS (VALUES {values})
+            UPDATE users AS u SET
+                username = COALESCE(u.username, i.username), first_name = COALESCE(u.first_name, i.first_name),
+                last_name = COALESCE(u.last_name, i.last_name), access_hash = COALESCE(u.access_hash, i.access_hash)
+            FROM incoming AS i
+            WHERE u.bot_id=i.bot_id AND u.user_id=i.user_id AND (
+                (u.username IS NULL AND i.username IS NOT NULL) OR
+                (u.first_name IS NULL AND i.first_name IS NOT NULL) OR
+                (u.last_name IS NULL AND i.last_name IS NOT NULL) OR
+                (u.access_hash IS NULL AND i.access_hash IS NOT NULL))
+        """, tuple(value for row in partial for value in row))
+    return len(added)
+
+
 def save_batch(conn, bot_id, high, low, result):
+    if isinstance(conn, PostgresConnection):
+        # Yield to a concurrent live update instead of waiting on the same
+        # user or message while holding locks on the rest of the page.
+        conn.execute("SET LOCAL lock_timeout = '75ms'")
     # Claim the checkpoint before saving any rows. This update locks the job
     # until the writer commits the messages and counters in the same transaction.
     claimed = conn.execute("""
@@ -68,18 +107,23 @@ def save_batch(conn, bot_id, high, low, result):
     if not messages:
         return
 
-    users = {uid for uid, _ in messages}
-    marks = ",".join("?" for _ in users)
-    known = conn.execute(f"SELECT user_id FROM users WHERE bot_id=? AND user_id IN ({marks})",
-                         (bot_id, *users))
-    users.difference_update(row["user_id"] for row in known)
     contacts = {user.id: user for user in result.users}
-    for message in messages.values():
-        save_private(conn, bot_id, message, contacts.get(message.peer_id.user_id))
+    rows = [message_values(conn, bot_id, uid, message, "out" if message.out else "in")
+            for (uid, _), message in messages.items()]
+    added_users = insert_contacts(conn, bot_id, {uid for uid, _ in messages}, contacts)
+    values = ",".join(["(?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)"] * len(rows))
+    # A live transaction may have inserted a message since the lookup above.
+    # Only rows actually inserted by this job belong in its progress counters.
+    inserted = conn.execute(f"""
+        INSERT INTO messages(bot_id, user_id, chat_id, message_id, text, received_at,
+                             direction, media_type, sender, media_json, collected_at)
+        VALUES {values} ON CONFLICT(bot_id, chat_id, message_id) DO NOTHING RETURNING id
+    """, tuple(value for row in rows for value in row))
+    added_messages = len(inserted.fetchall())
     conn.execute("""
         UPDATE history_restore SET added_users=added_users+?, added_messages=added_messages+?
         WHERE bot_id=?
-    """, (len(users), len(messages), bot_id))
+    """, (added_users, added_messages, bot_id))
 
 
 async def restore(client, store, bot_id, writer, sleep=asyncio.sleep):
@@ -99,7 +143,16 @@ async def restore(client, store, bot_id, writer, sleep=asyncio.sleep):
             result = await client(functions.messages.GetMessagesRequest(
                 [types.InputMessageID(i) for i in range(low, high + 1)]
             ))
-            await writer.submit(lambda conn: save_batch(conn, bot_id, high, low, result))
+            delay = 0.25
+            while True:
+                try:
+                    await writer.submit(lambda conn: save_batch(conn, bot_id, high, low, result))
+                    break
+                except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected):
+                    # PostgreSQL rolled the whole transaction back. Reuse the
+                    # fetched page and recheck the pause flag and cursor on retry.
+                    await sleep(delay)
+                    delay = min(delay * 2, 5)
         except errors.FloodWaitError as exc:
             await asyncio.to_thread(store.write, "UPDATE history_restore SET retry_at=? WHERE bot_id=? AND next_id=?",
                                     int(time.time()) + exc.seconds + 1, bot_id, high)

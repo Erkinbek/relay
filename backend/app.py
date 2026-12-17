@@ -27,7 +27,6 @@ import outbox
 import views
 from listeners import Listeners
 from store import Store
-from writer import Writer
 
 BASE = Path(__file__).resolve().parent
 log = logging.getLogger(__name__)
@@ -51,16 +50,13 @@ async def lifespan(application):
         store = Store(BASE / os.environ["DB_FILE"])
     else:
         store = Store("postgresql://relay:relay@localhost:5432/relay")
-    writer = Writer(store.open_writer())
-    writer_task = asyncio.create_task(writer.run())
-    listeners = Listeners(store, telegram_id, telegram_hash, key, writer=writer)
+    listeners = Listeners(store, telegram_id, telegram_hash, key)
     # Panelda saqlangan Telegram kalitlari .env'dagidan ustun turadi.
     saved = {row["key"]: row["value"] for row in store.all("SELECT key, value FROM settings")}
     if saved.get("telegram_api_id") and saved.get("telegram_api_hash"):
         listeners.api_id = int(saved["telegram_api_id"])
         listeners.api_hash = listeners.unseal(saved["telegram_api_hash"])
     application.state.store = store
-    application.state.writer = writer
     application.state.listeners = listeners
     application.state.admin_key = admin_key.encode()
     try:
@@ -75,8 +71,6 @@ async def lifespan(application):
         yield
     finally:
         await listeners.close()
-        await writer.close()
-        writer_task.cancel()
         store.db.close()
 
 
@@ -239,7 +233,7 @@ def history_status(bot_id: str):
 
 
 @api.post("/bots/{bot_id}/history", status_code=202)
-async def restore_history(bot_id: str):
+def restore_history(bot_id: str):
     get_bot(bot_id)
     if bot_id not in app.state.listeners.clients:
         raise HTTPException(409, "Avval botni ishga tushiring")

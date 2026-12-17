@@ -25,17 +25,22 @@ FAILURES_BEFORE_ALERT = 3
 CURRENT_DELAY = {}  # bot_id -> seconds until the next getDifference, for the panel
 
 
-def save_private(conn, bot_id, message, contact=None, input_chat=None, sender=None):
-    if not isinstance(message, (types.Message, types.MessageService)) or not isinstance(message.peer_id, types.PeerUser):
-        return
-    user_id = message.peer_id.user_id
-    # Outgoing messages have the bot as sender. The dialog peer is the customer.
+def private_contact(user_id, contact, input_chat=None):
     user = contact if isinstance(contact, types.User) and contact.id == user_id else None
     access_hash = None
     if isinstance(input_chat, types.InputPeerUser) and input_chat.user_id == user_id:
         access_hash = input_chat.access_hash
     elif user and not user.min:
         access_hash = user.access_hash
+    return user, access_hash
+
+
+def save_private(conn, bot_id, message, contact=None, input_chat=None, sender=None):
+    if not isinstance(message, (types.Message, types.MessageService)) or not isinstance(message.peer_id, types.PeerUser):
+        return
+    # Outgoing messages have the bot as sender. The dialog peer is the customer.
+    user_id = message.peer_id.user_id
+    user, access_hash = private_contact(user_id, contact, input_chat)
     upsert_private(conn, bot_id, str(user_id), user, access_hash, message, sender)
 
 
@@ -73,8 +78,13 @@ def archived_cursor(store, bot_id):
 
 
 async def load_cursor(client, store, writer, bot_id):
-    lookup = "SELECT pts, qts, date FROM cursors WHERE bot_id=? AND scope=?"
-    row = await asyncio.to_thread(store.one, lookup, bot_id, SCOPE)
+    def checkpoint(conn):
+        return conn.execute("SELECT pts, qts, date FROM cursors WHERE bot_id=? AND scope=?",
+                            (bot_id, SCOPE)).fetchone()
+
+    # Read and advance through the live queue. Neither needs a connection
+    # from the reporting pool, even while every bot is importing history.
+    row = await writer.submit(checkpoint)
     if row is None:
         current = await client(functions.updates.GetStateRequest())
         archived = await asyncio.to_thread(archived_cursor, store, bot_id)
@@ -85,7 +95,7 @@ async def load_cursor(client, store, writer, bot_id):
             INSERT INTO cursors (bot_id, scope, pts, qts, date)
             VALUES (?, ?, ?, ?, ?) ON CONFLICT(bot_id, scope) DO NOTHING
         """, (bot_id, SCOPE, pts, current.qts, date)))
-        row = await asyncio.to_thread(store.one, lookup, bot_id, SCOPE)
+        row = await writer.submit(checkpoint)
     return row["pts"], row["qts"], row["date"]
 
 

@@ -9,6 +9,7 @@ from history_restore import restore
 from media_backfill import backfill_media
 from message_sync import CURRENT_DELAY, reconcile
 from outbox import run_outbox
+from writer import WriterPool
 
 log = logging.getLogger(__name__)
 SESSION_PREFIX = "telethon:"
@@ -24,7 +25,7 @@ class IdentityMismatch(Exception):
 
 
 class Listeners:
-    def __init__(self, store, api_id, api_hash, key, client_factory=TelegramClient, writer=None, sleep=asyncio.sleep):
+    def __init__(self, store, api_id, api_hash, key, client_factory=TelegramClient, sleep=asyncio.sleep):
         self.store = store
         self.api_id = api_id
         self.api_hash = api_hash
@@ -32,7 +33,8 @@ class Listeners:
         self.tasks = {}
         self.clients = {}
         self.client_factory = client_factory
-        self.writer = writer
+        self.live_writes = WriterPool(store, "live")
+        self.background_writes = WriterPool(store, "history", max_batch=1)
         self.wakeups = {}
         self.retry_now = {}  # bot_id -> Event that cuts a reconnect wait short
         self.sleep = sleep
@@ -110,6 +112,7 @@ class Listeners:
         bot_id = row["id"]
         client = None
         workers = []
+        writers = []
         try:
             saved = row["session"]
             session_text = self.unseal(saved.removeprefix(SESSION_PREFIX)) if saved.startswith(SESSION_PREFIX) else ""
@@ -129,14 +132,18 @@ class Listeners:
                 "UPDATE bots SET telegram_id=?, session=? WHERE id=?",
                 str(me.id), SESSION_PREFIX + self.seal(session.save()), bot_id,
             )
+            live = self.live_writes.open(bot_id)
+            writers.append(live)
+            background = self.background_writes.open(bot_id)
+            writers.append(background)
             self.clients[bot_id] = client
             self.store.status(bot_id, "running")
             wakeup = self.wakeups.setdefault(bot_id, asyncio.Event())
             workers = [
-                asyncio.create_task(reconcile(client, self.store, self.writer, bot_id), name="sync"),
-                asyncio.create_task(restore(client, self.store, bot_id, self.writer), name="history"),
-                asyncio.create_task(backfill_media(client, self.store, self.writer, bot_id), name="media"),
-                asyncio.create_task(run_outbox(client, self.store, self.writer, bot_id, wakeup), name="outbox"),
+                asyncio.create_task(reconcile(client, self.store, live, bot_id), name="sync"),
+                asyncio.create_task(restore(client, self.store, bot_id, background), name="history"),
+                asyncio.create_task(backfill_media(client, self.store, background, bot_id), name="media"),
+                asyncio.create_task(run_outbox(client, self.store, live, bot_id, wakeup), name="outbox"),
             ]
             self.event(bot_id, "connected", "pull-only: receive_updates o‘chiq, faqat getDifference")
             disconnected = asyncio.ensure_future(client.disconnected)
@@ -170,6 +177,9 @@ class Listeners:
             await asyncio.gather(*workers, return_exceptions=True)
             CURRENT_DELAY.pop(bot_id, None)
             self.clients.pop(bot_id, None)
+            # A cancelled producer may already have started a transaction. Drain
+            # it before reconnecting so the next pull observes the committed cursor.
+            await asyncio.gather(*(writer.close() for writer in writers))
             try:
                 if client is not None:
                     await client.disconnect()
@@ -198,3 +208,5 @@ class Listeners:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.live_writes.close()
+        self.background_writes.close()

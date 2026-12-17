@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 async def backfill_media(client, store, writer, bot_id, sleep=asyncio.sleep, batch=100):
     while True:
         rows = await asyncio.to_thread(store.all, """
-            SELECT message_id FROM messages
+            SELECT id, message_id FROM messages
             WHERE bot_id = ? AND media_type IS NOT NULL AND media_json IS NULL
             ORDER BY id DESC LIMIT ?
         """, bot_id, batch)
@@ -39,13 +39,15 @@ async def backfill_media(client, store, writer, bot_id, sleep=asyncio.sleep, bat
             continue
         found = {m.id: m for m in result.messages if not isinstance(m, types.MessageEmpty)}
 
-        def op(conn, ids=ids, found=found):
-            for message_id in ids:
-                details = describe(found.get(message_id)) or {"type": "unavailable"}
-                conn.execute("""
-                    UPDATE messages SET media_json = ?
-                    WHERE bot_id = ? AND message_id = ? AND media_json IS NULL
-                """, (json.dumps(details, ensure_ascii=False, default=str), bot_id, str(message_id)))
+        def op(conn, rows=rows, found=found):
+            updates = []
+            for row in rows:
+                details = describe(found.get(int(row["message_id"]))) or {"type": "unavailable"}
+                updates.append((json.dumps(details, ensure_ascii=False, default=str), row["id"], bot_id))
+            conn.executemany("""
+                UPDATE messages SET media_json = ?
+                WHERE id = ? AND bot_id = ? AND media_json IS NULL
+            """, updates)
 
         await writer.submit(op)
         await sleep(1)

@@ -4,7 +4,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -13,6 +13,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
+from telethon.tl import types
 
 from broadcasts import NewBroadcast, audience_version, enqueue_campaign
 import history_restore
@@ -20,7 +21,7 @@ from message_sync import pull_once
 from migrate_sqlite_to_postgres import BATCH_SIZE, TABLES, migrate
 from store import Store, payload_hash
 from tests.tl import FakeClient, diff, msg, state
-from writer import Writer
+from writer import Writer, WriterPool
 
 AUTH = {"Authorization": "Bearer k"}
 
@@ -202,3 +203,111 @@ def test_migration_rolls_back_bad_data_after_an_earlier_table(store, pg_store, p
         migrate(store.path, pg_url)
     assert pg_store.one("SELECT COUNT(*) FROM bots")[0] == 0
     assert store.one("SELECT COUNT(*) FROM bots")[0] == 1
+
+async def test_blocked_import_cannot_starve_other_bots_or_live_sync(pg_store):
+    live = WriterPool(pg_store, "live", parallelism=2)
+    archive = WriterPool(pg_store, "history", parallelism=2, max_batch=1)
+    writers = [pool.open(bot) for pool in (live, archive) for bot in ("a", "b")]
+    a, b, old_a, old_b = writers
+    release = Event()
+    entered = [Event(), Event()]
+
+    def block(conn, index):
+        conn.execute("SELECT 1")
+        entered[index].set()
+        assert release.wait(10)
+
+    try:
+        stalled = old_a.submit(lambda c: block(c, 0))
+        assert await asyncio.to_thread(entered[0].wait, 3)
+        # Bot B can import while bot A's background transaction is held open.
+        pg_store.write("INSERT INTO history_restore(bot_id,upper_id,next_id,state) VALUES ('b',1,1,'running')")
+        page = SimpleNamespace(messages=[msg(1, 7)], users=[])
+        await asyncio.wait_for(old_b.submit(lambda c: history_restore.save_batch(c, "b", 1, 1, page)), 3)
+        assert history_restore.status(pg_store, "b")["added_messages"] == 1
+
+        # Saturate all available background connections and worker threads.
+        other = old_b.submit(lambda c: block(c, 1))
+        assert await asyncio.to_thread(entered[1].wait, 3)
+        await asyncio.wait_for(asyncio.gather(*(
+            pull_once(FakeClient([state(10), diff([msg(2, 7)], pts=11)]), pg_store, writer, bot)
+            for bot, writer in (("a", a), ("b", b))
+        )), 3)
+        assert not stalled.done() and not other.done()
+        assert pg_store.one("SELECT COUNT(*) FROM cursors WHERE pts=11")[0] == 2
+        assert pg_store.one("SELECT COUNT(*) FROM messages WHERE message_id='2'")[0] == 2
+        release.set()
+        await asyncio.gather(stalled, other)
+    finally:
+        release.set()
+        await asyncio.gather(*(writer.close() for writer in writers))
+        live.close()
+        archive.close()
+
+
+async def test_real_time_insert_wins_during_history_lookup(pg_store, monkeypatch):
+    store = pg_store
+    store.write("INSERT INTO history_restore(bot_id,upper_id,next_id,state) VALUES ('a',2,2,'running')")
+    live = WriterPool(store, "live")
+    archive = WriterPool(store, "history", max_batch=1)
+    new, old = live.open("a"), archive.open("a")
+    checked, resume = Event(), Event()
+    insert = history_restore.insert_contacts
+
+    def hold(conn, *args):
+        checked.set()
+        assert resume.wait(8)
+        return insert(conn, *args)
+
+    monkeypatch.setattr(history_restore, "insert_contacts", hold)
+    page = SimpleNamespace(messages=[msg(1, 7, "archive"), msg(2, 7, "old")],
+                           users=[types.User(id=7, first_name="Old", last_name="Surname", access_hash=77)])
+    try:
+        pending = old.submit(lambda c: history_restore.save_batch(c, "a", 2, 1, page))
+        assert await asyncio.to_thread(checked.wait, 3)
+        tg = FakeClient([state(10), diff([msg(1, 7, "live")], pts=11,
+                                          users=[types.User(id=7, first_name="Current", access_hash=88)])])
+        await asyncio.wait_for(pull_once(tg, store, new, "a"), 3)
+        resume.set()
+        await pending
+        profile = store.one("SELECT * FROM users")
+        assert (profile["first_name"], profile["last_name"], profile["access_hash"]) == ("Current", "Surname", "88")
+        row = history_restore.status(store, "a")
+        assert (row["added_users"], row["added_messages"], row["state"]) == (0, 1, "complete")
+        assert store.one("SELECT text FROM messages WHERE message_id='1'")[0] == "live"
+        assert store.one("SELECT COUNT(*) FROM messages")[0] == 2
+    finally:
+        resume.set()
+        await asyncio.gather(old.close(), new.close())
+        live.close()
+        archive.close()
+
+
+async def test_import_yields_on_row_lock_without_refetching_telegram(pg_store, pg_url):
+    store = pg_store
+    store.write("INSERT INTO history_restore(bot_id,upper_id,next_id,state) VALUES ('a',1,1,'running')")
+    page = SimpleNamespace(messages=[msg(1, 7)], users=[])
+    client = FakeClient([page])
+    archive = WriterPool(store, "history", max_batch=1)
+    writer = archive.open("a")
+    waits = []
+    with psycopg.connect(pg_url) as other:
+        other.execute("SELECT * FROM history_restore FOR UPDATE")
+
+        async def sleep(delay):
+            waits.append(delay)
+            if len(waits) == 1:
+                other.commit()
+            else:
+                raise asyncio.CancelledError
+
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(history_restore.restore(client, store, "a", writer, sleep=sleep), 4)
+            assert waits == [0.25, 1]
+            assert len(client.requests) == 1
+            assert history_restore.status(store, "a")["added_messages"] == 1
+        finally:
+            other.rollback()
+            await writer.close()
+            archive.close()

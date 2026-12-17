@@ -242,3 +242,70 @@ async def test_supervisor_retries_even_when_database_status_writes_fail(store, m
     await asyncio.wait_for(ls.tasks["b"], 2)
     assert waits == [5]
     assert store.one("SELECT last_error FROM bots")["last_error"] == "xato"
+
+async def test_each_bot_owns_and_drains_two_independent_queues(store, monkeypatch):
+    from threading import Event
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            self.disconnected = asyncio.get_running_loop().create_future()
+
+        async def start(self, bot_token):
+            self.id = int(bot_token.split(":")[0])
+
+        async def get_me(self):
+            return SimpleNamespace(bot=True, id=self.id)
+
+        async def disconnect(self):
+            pass
+
+    queues = {}
+    ready = asyncio.Event()
+
+    def capture(kind, bot_position, writer_position):
+        async def worker(*args):
+            queues[args[bot_position], kind] = args[writer_position]
+            if len(queues) == 8:
+                ready.set()
+            await asyncio.Event().wait()
+        return worker
+
+    for kind in ("reconcile", "backfill_media", "run_outbox"):
+        monkeypatch.setattr(listeners_module, kind, capture(kind, 3, 2))
+    monkeypatch.setattr(listeners_module, "restore", capture("restore", 2, 3))
+    ls = Listeners(store, 1, "h", bytes(32), client_factory=Client)
+    release, entered = Event(), Event()
+
+    def slow(conn):
+        entered.set()
+        assert release.wait(5)
+        conn.execute("INSERT INTO notes(user_id, text) VALUES ('7', 'committed')")
+
+    try:
+        for bot in ("1", "2"):
+            store.write("INSERT INTO bots(id, name, token_enc) VALUES (?, 'bot', ?)", bot, ls.seal(bot + ":test"))
+            ls.start(store.one("SELECT * FROM bots WHERE id=?", bot))
+        await asyncio.wait_for(ready.wait(), 3)
+        assert len(set(queues.values())) == 4
+        for bot in ("1", "2"):
+            assert queues[bot, "reconcile"] is queues[bot, "run_outbox"]
+            assert queues[bot, "restore"] is queues[bot, "backfill_media"]
+            assert queues[bot, "restore"].executor is not queues[bot, "reconcile"].executor
+        old = queues["1", "restore"]
+        pending = old.submit(slow)
+        assert await asyncio.to_thread(entered.wait, 2)
+        stopping = asyncio.create_task(ls.stop("1"))
+        await asyncio.wait_for(queues["2", "reconcile"].submit(lambda c: c.execute("SELECT 1")), 2)
+        assert not stopping.done()
+        release.set()
+        await asyncio.wait_for(stopping, 2)
+        await pending
+        assert store.one("SELECT text FROM notes")[0] == "committed"
+        assert old.closed and old.task.done()
+        with pytest.raises(RuntimeError, match="closed"):
+            old.submit(slow)
+        assert not queues["2", "restore"].closed
+    finally:
+        release.set()
+        await ls.close()
+    assert all(q.closed and q.task.done() for q in queues.values())
