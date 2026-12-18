@@ -159,6 +159,31 @@ class Panel(unittest.TestCase):
         expect(panel).to_contain_text("Tiklash yakunlandi.")
         expect(panel).to_contain_text("100%")
 
+    def test_adaptive_history_speed_and_live_priority(self):
+        p = self.page
+        self.history = {"state": "running", "upper_id": 5000, "next_id": 3200,
+                        "added_users": 10, "added_messages": 1200, "retry_in": 0,
+                        "adaptive": {"batch_size": 150, "interval": 2.5, "sampling": False,
+                                     "rates_by_size": {"200": 24500, "150": 30200, "100": 21000, "50": 13000},
+                                     "protecting_live": True, "next_request_in": 0, "sample_seconds": 300,
+                                     "ids_per_hour": 21600, "messages_per_hour": 14400, "efficiency": 80,
+                                     "eta_seconds": 640}}
+        p.locator(".side-bots button").first.click()
+        panel = p.locator(".restore")
+        expect(panel).to_contain_text("Avval jonli xabarlar olinmoqda")
+        metrics = panel.locator(".restore-adaptive")
+        expect(metrics).to_contain_text("Paket hajmi tanlandi")
+        expect(metrics).to_contain_text("150 ID")
+        expect(metrics).to_contain_text("ID/soat")
+        expect(metrics).to_contain_text("xabar/soat")
+        expect(metrics).to_contain_text("80%")
+        self.assertNotIn("—", metrics.inner_text())
+        metrics.locator("summary").click()
+        expect(metrics.locator("details dd")).to_have_count(4)
+        self.history.pop("adaptive")
+        p.clock.fast_forward(5000)
+        expect(metrics).to_have_count(0)
+
     def test_chart_and_user_paging(self):
         p = self.page
         p.get_by_role("button", name="1 soat").click()

@@ -96,6 +96,39 @@ def test_concurrent_confirmations_create_one_campaign(pg_store):
     assert pg_store.one("SELECT COUNT(*) FROM outbox")[0] == 2
 
 
+async def test_adaptive_packed_import_preserves_concurrent_postgres_message(pg_store):
+    from history_control import HistoryControl
+
+    store = pg_store
+    pool = WriterPool(store, "history", max_batch=1)
+    writer = pool.open("b")
+    control = HistoryControl()
+    control.live_finished("empty", 30, False)
+    store.write("INSERT INTO history_restore(bot_id,upper_id,next_id,state) VALUES ('b',800,800,'running')")
+    store.write("""INSERT INTO messages(bot_id,user_id,chat_id,message_id,text)
+                   SELECT 'b','7','7',i::text,'live' FROM generate_series(1,800) i WHERE i NOT IN (1,301,790)""")
+
+    async def request(page):
+        assert [i.id for i in page.id] == [1, 301, 790]
+        store.write("""INSERT INTO messages(bot_id,user_id,chat_id,message_id,text)
+                       VALUES('b','7','7','301','live')""")
+        return SimpleNamespace(messages=[msg(i.id, 7, "archive") for i in page.id], users=[])
+
+    async def stop(_):
+        raise asyncio.CancelledError
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await history_restore.restore(request, store, "b", writer, sleep=stop, control=control)
+        row = history_restore.status(store, "b")
+        assert (row["next_id"], row["skipped_ids"], row["added_messages"]) == (0, 797, 2)
+        assert store.one("SELECT count(*) FROM messages WHERE text='live'")[0] == 798
+        assert control.metrics(row)["efficiency"] == 66.7
+    finally:
+        await writer.close()
+        pool.close()
+
+
 async def test_history_upgrade_and_precheck_on_postgres(pg_url):
     with psycopg.connect(pg_url) as conn:
         conn.execute("""CREATE TABLE history_restore (

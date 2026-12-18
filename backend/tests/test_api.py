@@ -100,6 +100,23 @@ def test_media_file_is_served(client, db):
     assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content.startswith(b"\xff\xd8")
 
 
+def test_only_the_selected_bot_shares_media_limits_and_exposes_metrics(client, db):
+    import app as backend
+    from history_control import HistoryControl
+
+    db.execute("INSERT INTO bots (id,name,token_enc) VALUES ('b','one','x'),('c','two','y')")
+    db.execute("""INSERT INTO history_restore(bot_id,upper_id,next_id,state)
+                  VALUES ('b',900,500,'running'),('c',800,400,'running')""")
+    listeners = backend.app.state.listeners
+    listeners.controls["b"] = HistoryControl(retry_in=30, clock=lambda: 10)
+    listeners.clients["b"] = MediaTelegram()
+    history = client.get("/api/bots/b/history", headers=AUTH).json()
+    assert history["adaptive"]["next_request_in"] == 30
+    assert "adaptive" not in client.get("/api/bots/c/history", headers=AUTH).json()
+    response = client.get("/api/bots/b/media/31", headers=AUTH)
+    assert response.status_code == 429 and response.headers["retry-after"] == "30"
+
+
 def test_media_needs_a_connected_bot(client, db):
     db.execute("INSERT INTO bots (id, name, token_enc) VALUES ('b','n','x')")
     assert client.get("/api/bots/b/media/31", headers=AUTH).status_code == 409

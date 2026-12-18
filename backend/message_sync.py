@@ -109,7 +109,7 @@ def store_update(conn, bot_id, update):
     """, (bot_id, kind, payload, payload_json, payload_hash(payload)))
 
 
-async def pull_once(client, store, writer, bot_id):
+async def pull_once(client, store, writer, bot_id, *, control=None):
     pts, qts, date = await load_cursor(client, store, writer, bot_id)
     diff = await client(functions.updates.GetDifferenceRequest(
         pts=pts, date=datetime.fromtimestamp(date, timezone.utc), qts=qts,
@@ -159,6 +159,13 @@ async def pull_once(client, store, writer, bot_id):
         """, (bot_id, SCOPE, *new))
 
     await writer.submit(op)
+    if control is not None:
+        # Check only after the live transaction commits. A late incoming
+        # message temporarily yields background capacity to the live poller.
+        now = datetime.now(timezone.utc).timestamp()
+        if gap or any(not getattr(m, "out", False) and getattr(m, "date", None)
+                      and now - m.date.timestamp() > 8 for m in messages):
+            control.recover_at = control.clock() + 10
     return kind
 
 
@@ -170,14 +177,17 @@ async def mark_bot(writer, bot_id, status, error):
         log.warning("Could not record status for %s (%s)", bot_id, type(exc).__name__)
 
 
-async def reconcile(client, store, writer, bot_id, rng=None, sleep=asyncio.sleep):
+async def reconcile(client, store, writer, bot_id, rng=None, sleep=asyncio.sleep, *, control=None):
     rng = rng or random.Random()
     delay = 1.0
     failures = 0
     while True:
         flood = 0
+        if control is not None:
+            control.live_busy = True
+            started = control.clock()
         try:
-            kind = await pull_once(client, store, writer, bot_id)
+            kind = await pull_once(client, store, writer, bot_id, control=control)
         except errors.FloodWaitError as exc:
             kind, flood = "error", exc.seconds
             await writer.submit(lambda c: record_event(c, bot_id, "flood_wait", f"getDifference · {exc.seconds} s"))
@@ -198,4 +208,7 @@ async def reconcile(client, store, writer, bot_id, rng=None, sleep=asyncio.sleep
             failures = 0
         delay = next_delay(delay, kind)
         CURRENT_DELAY[bot_id] = max(flood, delay)
-        await sleep(max(flood, jitter(delay, rng)))
+        wait = max(flood, jitter(delay, rng))
+        if control is not None:
+            control.live_finished(kind, wait, slow=control.clock() - started > 3)
+        await sleep(wait)

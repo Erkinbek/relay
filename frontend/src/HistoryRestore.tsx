@@ -1,5 +1,19 @@
 import { useEffect, useState } from 'react';
-import { n } from './ui';
+import { fullDate, n, timeOf } from './ui';
+
+type AdaptiveStats = {
+  batch_size: number;
+  interval: number;
+  sampling: boolean;
+  rates_by_size: Record<string, number>;
+  protecting_live: boolean;
+  next_request_in: number;
+  sample_seconds: number;
+  ids_per_hour: number | null;
+  messages_per_hour: number | null;
+  efficiency: number | null;
+  eta_seconds: number | null;
+};
 
 type Status = {
   state: 'idle' | 'running' | 'paused' | 'complete' | 'error';
@@ -15,8 +29,31 @@ type Status = {
   wait_count?: number;
   wait_seconds?: number;
   last_wait_seconds?: number;
+  adaptive?: AdaptiveStats;
   error?: string;
 };
+
+function AdaptiveHistory({ stats }: { stats: AdaptiveStats }) {
+  const eta = stats.eta_seconds == null ? null : new Date(Date.now() + stats.eta_seconds * 1000);
+  return <div className="restore-adaptive">
+    <strong>{stats.sampling ? 'Paket hajmi sinovda' : 'Paket hajmi tanlandi'}</strong>
+    <dl className="restore-stats num">
+      <dt>Paket va tanaffus</dt><dd>{n(stats.batch_size)} ID · {stats.interval.toLocaleString('uz-UZ')} s</dd>
+      <dt>Tekshirish tezligi</dt><dd>{stats.ids_per_hour == null ? 'O‘lchanmoqda' : n(stats.ids_per_hour) + ' ID/soat'}</dd>
+      <dt>Tiklash tezligi</dt><dd>{stats.messages_per_hour == null ? 'O‘lchanmoqda' : n(stats.messages_per_hour) + ' xabar/soat'}</dd>
+      <dt>So‘ralgan ID’lardan tiklandi</dt><dd>{stats.efficiency == null ? '—' : stats.efficiency.toLocaleString('uz-UZ') + '%'}</dd>
+      <dt>Taxminiy yakun</dt><dd>{eta ? fullDate(eta) + ', ' + timeOf(eta) : '—'}</dd>
+    </dl>
+    {stats.sample_seconds >= 60 && <small className="muted">Oxirgi {Math.floor(stats.sample_seconds / 60)} daqiqa asosida</small>}
+    {Object.keys(stats.rates_by_size).length > 0 && <details>
+      <summary>Paketlar bo‘yicha tezlik</summary>
+      <dl className="restore-stats num">
+        {Object.entries(stats.rates_by_size).map(([size, rate]) =>
+          <div key={size}><dt>{size} ta ID</dt><dd>{n(rate)} ID/soat</dd></div>)}
+      </dl>
+    </details>}
+  </div>;
+}
 
 type Props = {
   active: boolean;
@@ -59,7 +96,8 @@ export function HistoryRestore({ active, load, start, pause }: Props) {
   }
 
   useEffect(() => {
-    const delay = status?.retry_in ?? (status?.retry_at ?? 0) - Date.now() / 1000;
+    const delay = Math.max(status?.retry_in ?? (status?.retry_at ?? 0) - Date.now() / 1000,
+      status?.adaptive?.next_request_in ?? 0);
     if (!active || status?.state !== 'running' || delay <= 0) {
       setRemaining(0);
       return;
@@ -78,6 +116,7 @@ export function HistoryRestore({ active, load, start, pause }: Props) {
   const checked = upper - (status?.next_id ?? upper);
   const percent = upper ? checked * 100 / upper : 0;
   const waiting = active && status?.state === 'running' && remaining > 0;
+  const adaptive = active && status?.state === 'running' ? status.adaptive : undefined;
   return <section className="restore">
     <h2>Suhbat tarixini tiklash</h2>
     <p>Telegram’da saqlangan shaxsiy xabarlar va ularning kontaktlarini shu botga import qiladi.</p>
@@ -88,9 +127,11 @@ export function HistoryRestore({ active, load, start, pause }: Props) {
       </div>
       <progress aria-label="Tekshirilgan xabar ID’lari" max={upper} value={checked}/>
       <p role="status">{status.state === 'paused' ? 'Tiklash pauzada.' : status.state === 'complete' ? 'Tiklash yakunlandi.' : status.state === 'error' ? 'Tiklash to‘xtadi.' :
-        !active ? 'Bot ishga tushganda davom etadi.' : waiting ? 'Telegram cheklovi tugashi kutilmoqda.' : 'Tiklanmoqda…'}
+        !active ? 'Bot ishga tushganda davom etadi.' : waiting && (status.retry_in ?? status.retry_at) ? 'Telegram cheklovi tugashi kutilmoqda.' :
+        adaptive?.protecting_live ? 'Avval jonli xabarlar olinmoqda.' : 'Tiklanmoqda…'}
         {' '}{n(status.added_users)} ta yangi kontakt, {n(status.added_messages)} ta xabar.</p>
       {waiting && <div className="restore-wait" role="timer">Keyingi so‘rovgacha {n(remaining)} s</div>}
+      {adaptive && <AdaptiveHistory stats={adaptive}/>}
       <dl className="restore-stats num">
         {(status.skipped_ids ?? 0) > 0 && <>
           <dt>Bazada bor ID’lar</dt><dd>{n(status.skipped_ids)}</dd>

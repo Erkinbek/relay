@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -16,13 +17,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
-from telethon.errors import FloodWaitError, RPCError
+from telethon.errors import RPCError
 from telethon import functions
 from telethon.tl import types as tl
 from telethon.tl.types import InputPeerUser
 
 import broadcasts
 import history_restore
+from history_control import Deferred, FLOODS
 import outbox
 import views
 from listeners import Listeners
@@ -225,11 +227,20 @@ async def stop_bot(bot_id: str):
     return {"ok": True}
 
 
+def history_response(bot_id, row):
+    if not row:
+        return {"state": "idle"}
+    control = app.state.listeners.controls.get(bot_id)
+    if control is not None:
+        return {**row, "adaptive": control.metrics(row)}
+    return row
+
+
 @api.get("/bots/{bot_id}/history")
 def history_status(bot_id: str):
     get_bot(bot_id)
     row = history_restore.status(app.state.store, bot_id)
-    return dict(row) if row else {"state": "idle"}
+    return history_response(bot_id, row)
 
 
 @api.post("/bots/{bot_id}/history", status_code=202)
@@ -238,7 +249,7 @@ def restore_history(bot_id: str):
     if bot_id not in app.state.listeners.clients:
         raise HTTPException(409, "Avval botni ishga tushiring")
     try:
-        return dict(history_restore.begin(app.state.store, bot_id))
+        return history_response(bot_id, history_restore.begin(app.state.store, bot_id))
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
 
@@ -247,7 +258,7 @@ def restore_history(bot_id: str):
 def pause_history(bot_id: str):
     get_bot(bot_id)
     try:
-        return dict(history_restore.pause(app.state.store, bot_id))
+        return history_response(bot_id, history_restore.pause(app.state.store, bot_id))
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
 
@@ -328,9 +339,15 @@ async def media_file(bot_id: str, message_id: int, thumb: bool = False):
     if not client or not client.is_connected():
         raise HTTPException(409, "Faylni ko‘rish uchun botni ishga tushiring")
     try:
-        result = await client(functions.messages.GetMessagesRequest([tl.InputMessageID(message_id)]))
-    except FloodWaitError as exc:
-        raise HTTPException(429, f"{exc.seconds} soniyadan keyin qayta urinib ko‘ring") from None
+        control = app.state.listeners.controls.get(bot_id)
+        if control is None:
+            result = await client(functions.messages.GetMessagesRequest([tl.InputMessageID(message_id)]))
+        else:
+            result = await history_restore.request_messages(client, [message_id], control=control, source="preview")
+    except (Deferred, *FLOODS) as exc:
+        seconds = max(1, math.ceil(exc.seconds))
+        raise HTTPException(429, f"{seconds} soniyadan keyin qayta urinib ko‘ring",
+                            headers={"Retry-After": str(seconds)}) from None
     except (RPCError, OSError) as exc:
         raise HTTPException(502, f"Telegram faylni bermadi ({type(exc).__name__})") from None
     message = next((m for m in result.messages if isinstance(m, tl.Message) and m.media), None)

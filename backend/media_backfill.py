@@ -8,14 +8,16 @@ import asyncio
 import json
 import logging
 
-from telethon import errors, functions, types
+from telethon import functions, types
 
+from history_control import Deferred, FLOODS
+from history_restore import request_messages
 from media import describe
 
 log = logging.getLogger(__name__)
 
 
-async def backfill_media(client, store, writer, bot_id, sleep=asyncio.sleep, batch=100):
+async def backfill_media(client, store, writer, bot_id, sleep=asyncio.sleep, batch=100, *, control=None):
     while True:
         rows = await asyncio.to_thread(store.all, """
             SELECT id, message_id FROM messages
@@ -27,8 +29,14 @@ async def backfill_media(client, store, writer, bot_id, sleep=asyncio.sleep, bat
             continue
         ids = [int(row["message_id"]) for row in rows]
         try:
-            result = await client(functions.messages.GetMessagesRequest([types.InputMessageID(i) for i in ids]))
-        except errors.FloodWaitError as exc:
+            if control is None:
+                result = await client(functions.messages.GetMessagesRequest([types.InputMessageID(i) for i in ids]))
+            else:
+                result = await request_messages(client, ids, control=control, source="backfill")
+        except Deferred as exc:
+            await sleep(exc.seconds)
+            continue
+        except FLOODS as exc:
             await sleep(exc.seconds + 1)
             continue
         except asyncio.CancelledError:

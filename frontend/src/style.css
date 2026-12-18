@@ -497,6 +497,10 @@ button.tile:hover { border-color: var(--accent-line); background: var(--raised) 
 .restore-stats:not(:empty) { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 6px 10px; margin: 12px 0; font-size: 13px }
 .restore-stats dt { color: var(--muted) }
 .restore-stats dd { text-align: right }
+.restore-adaptive { margin-top: 12px; border-block: 1px solid var(--border); padding: 12px 0; font-size: 13px }
+.restore-adaptive details { margin-top: 8px }
+.restore-adaptive summary { color: var(--lavender); cursor: pointer }
+.restore-adaptive .restore-stats > div { display: contents }
 .token-form { display: grid; gap: 8px; max-width: 560px }
 .token-form .row { display: flex; gap: 8px } .token-form input { flex: 1 } .token-form small { font-size: 12px }
 

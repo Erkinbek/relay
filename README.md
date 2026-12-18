@@ -41,6 +41,32 @@ yaratish mumkin. Buyruqni alohida, tranzaksiyadan tashqarida bajaring.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_restore_lookup ON messages(bot_id, message_id);
 ```
 
+### Moslashuvchan tiklash
+
+Sinov rejimini alohida botda yoqish uchun `backend/.env` faylida `HISTORY_ADAPTIVE_BOT_IDS`
+qiymatiga `GET /api/bots` javobidagi ichki `id` ni yozing va Relay’ni qayta ishga tushiring.
+Bir nechta ID vergul bilan ajratiladi. Qiymat bo‘sh bo‘lsa barcha botlar odatdagi tartibda
+ishlaydi. Ro‘yxatdan olib tashlangan bot keyingi ishga tushishda o‘z kursoridan davom etadi.
+
+- Har bir so‘rov uchun 800 tagacha ketma-ket ID tekshiriladi. Turli oraliqlardagi bo‘sh
+  joylar bitta paketga yig‘iladi. Javob barcha so‘ralgan ID’larni, jumladan Telegram o‘chirilgan
+  xabarlar uchun yuboradigan `MessageEmpty` yozuvlarini qamrashi kerak. Chala javobda kursor
+  siljimaydi va tiklash xato bilan to‘xtaydi.
+- Relay 200, 150, 100 va 50 talik paketlarni real tiklash paytida solishtiradi. Har hajm uchun
+  uchta to‘liq paket oralig‘idagi jami vaqtga Telegram belgilagan kutish ham kiradi. Eng ko‘p ID
+  tekshirgan tezlik tanlanadi. 100 ta to‘liq paketdan so‘ng tanlov takrorlanadi. Muvaffaqiyatli
+  so‘rovdan keyingi qo‘shimcha tanaffus 1–6 soniya orasida o‘zgaradi. Telegram belgilagan
+  majburiy kutish muddatiga har doim rioya qilinadi.
+- Tiklash, media ma’lumotlarini to‘ldirish va panelda fayl ochish bir botning `messages.getMessages`
+  so‘rovlarini navbat bilan bajaradi. `getDifference` va xabar yuborish bu navbatni kutmaydi.
+  Jonli oqim band bo‘lsa, ortda qolsa yoki xatoga uchrasa, fon so‘rovlari kutadi. Jonli so‘rov
+  3 soniyadan oshsa yoki 8 soniyadan kech kelgan xabar aniqlansa, 10 soniya qo‘shimcha vaqt beriladi.
+- Bot sahifasidagi tezliklar kamida bir daqiqadan so‘ng, ko‘pi bilan oxirgi bir soat bo‘yicha
+  hisoblanadi. Samaradorlik yangi saqlangan xabarlarning so‘ralgan ID’larga nisbatidir.
+  Taxminiy yakun hisobida mahalliy bazadan topilgan ID’lar tezlikni sun’iy oshirmaydi.
+  Tezlik oynasi pauzadan so‘ng, sinov natijalari esa qayta ulanishda yangidan boshlanadi.
+  Tarix kursori, saqlangan xabarlar va tiklash uchun Telegram belgilagan kutish bazada qoladi.
+
 Bitta Relay jarayoni PostgreSQL’da jonli yozuvlar uchun 4 tagacha va tarix hamda media
 uchun yana 4 tagacha ulanish ishlatadi. API va boshqa so‘rovlar uchun 8 tagacha ulanish bor.
 Jami ko‘pi bilan 16 ta ulanish kerak bo‘ladi. Har bir bot uchun doimiy ulanish ochilmaydi.

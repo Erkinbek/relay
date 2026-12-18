@@ -5,8 +5,9 @@ import time
 from contextvars import ContextVar
 
 import psycopg
-from telethon import errors, functions, types
+from telethon import functions, types
 
+from history_control import Deferred, FLOODS
 from message_sync import private_contact
 from store import PostgresConnection, message_values, record_event, user_values
 
@@ -63,7 +64,24 @@ def missing_ids(conn, bot_id, high, low):
     return [i for i in ids if str(i) not in present]
 
 
-async def request_messages(client, ids):
+def plan_page(conn, bot_id, high, target, pack):
+    # Always cover one contiguous descending range. Stop at the last requested
+    # hole, never at the end of a lookahead containing unrequested holes.
+    low = max(1, high - target + 1)
+    missing = missing_ids(conn, bot_id, high, low)
+    if pack and low > 1 and len(missing) < target:
+        end = low - 1
+        low = max(1, high - 4 * PAGE_SIZE + 1)
+        missing = missing_ids(conn, bot_id, end, low) + missing
+        if len(missing) > target:
+            missing = missing[-target:]
+            low = missing[0]
+    return low, missing
+
+
+async def request_messages(client, ids, *, control=None, source="history"):
+    if control is not None:
+        return await control.request(source, lambda: request_messages(client, ids))
     request = functions.messages.GetMessagesRequest([types.InputMessageID(i) for i in ids])
     token = history_rpc.set(client)
     try:
@@ -132,15 +150,17 @@ def save_batch(conn, bot_id, high, low, result, *, skipped=0, request_ms=None):
         WHERE bot_id=? AND state='running' AND next_id=?
     """, (low - 1, "complete" if low == 1 else "running", skipped, int(result is None),
           request_ms, bot_id, high))
-    if not claimed.rowcount or result is None:
+    if not claimed.rowcount:
         return
+    if result is None:
+        return 0
 
     messages = {
         (str(m.peer_id.user_id), str(m.id)): m for m in result.messages
         if isinstance(m, (types.Message, types.MessageService)) and isinstance(m.peer_id, types.PeerUser)
     }
     if not messages:
-        return
+        return 0
 
     # At most 200 keys, fetched together instead of two SELECTs per message.
     pairs = ",".join("(?, ?)" for _ in messages)
@@ -152,7 +172,7 @@ def save_batch(conn, bot_id, high, low, result, *, skipped=0, request_ms=None):
     for row in existing:
         messages.pop((row["chat_id"], row["message_id"]))
     if not messages:
-        return
+        return 0
 
     contacts = {user.id: user for user in result.users}
     rows = [message_values(conn, bot_id, uid, message, "out" if message.out else "in")
@@ -171,40 +191,58 @@ def save_batch(conn, bot_id, high, low, result, *, skipped=0, request_ms=None):
         UPDATE history_restore SET added_users=added_users+?, added_messages=added_messages+?
         WHERE bot_id=?
     """, (added_users, added_messages, bot_id))
+    return added_messages
 
 
-async def restore(client, store, bot_id, writer, sleep=asyncio.sleep):
+async def restore(client, store, bot_id, writer, sleep=asyncio.sleep, *, control=None):
     """Advance only after a complete batch and its contacts are committed."""
     while True:
         row = await asyncio.to_thread(status, store, bot_id)
         if not row or row["state"] != "running":
+            if control is not None:
+                control.idle()
             await sleep(2)
             continue
+        if control is not None:
+            control.start()
+            if control.protecting_live():
+                await sleep(0.5)
+                continue
         if row["retry_in"] > 0:
             await sleep(row["retry_in"])
             continue
         high = row["next_id"]
-        low = max(1, high - PAGE_SIZE + 1)
+        target = control.size if control is not None else PAGE_SIZE
         try:
-            missing = await writer.submit(lambda conn: missing_ids(conn, bot_id, high, low))
+            low, missing = await writer.submit(lambda conn: plan_page(
+                conn, bot_id, high, target, control is not None))
             skipped = high - low + 1 - len(missing)
             result = request_ms = None
             if missing:
                 started = time.monotonic()
-                result = await request_messages(client, missing)
+                result = await request_messages(client, missing, control=control)
                 request_ms = round((time.monotonic() - started) * 1000)
+                if control is not None and {m.id for m in result.messages} != set(missing):
+                    # MessageEmpty explicitly accounts for deleted messages.
+                    # Never commit past an ID omitted from an incomplete reply.
+                    raise ValueError("Incomplete history response")
             delay = 0.25
             while True:
                 try:
-                    await writer.submit(lambda conn: save_batch(
+                    added = await writer.submit(lambda conn: save_batch(
                         conn, bot_id, high, low, result, skipped=skipped, request_ms=request_ms))
+                    if control is not None and added is not None:
+                        control.committed(high - low + 1, len(missing), added)
                     break
                 except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected):
                     # PostgreSQL rolled the whole transaction back. Reuse the
                     # fetched page and recheck the pause flag and cursor on retry.
                     await sleep(delay)
                     delay = min(delay * 2, 5)
-        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as exc:
+        except Deferred as exc:
+            await sleep(exc.seconds)
+            continue
+        except FLOODS as exc:
             seconds = max(1, exc.seconds)
             await writer.submit(lambda conn: record_wait(conn, bot_id, high, seconds))
             continue
@@ -220,4 +258,5 @@ async def restore(client, store, bot_id, writer, sleep=asyncio.sleep):
             continue
         # Keep the usual spacing between RPCs. Local pages only need to yield
         # briefly so a long contiguous archive doesn't monopolize the pool.
-        await sleep(1 if missing else 0.02)
+        interval = control.interval if control is not None else 1
+        await sleep(interval if missing else 0.02)
