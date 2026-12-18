@@ -492,6 +492,11 @@ button.tile:hover { border-color: var(--accent-line); background: var(--raised) 
 .restore h2 { margin-bottom: 8px }
 .restore p { font-size: 13px; color: var(--muted); margin: 8px 0 12px }
 .restore progress { display: block; width: 100%; height: 7px; accent-color: var(--violet) }
+.restore-progress { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 13px; margin-bottom: 6px }
+.restore-wait { color: var(--warn-text); background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: var(--r-xs); padding: 8px 10px; font-size: 13px }
+.restore-stats:not(:empty) { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 6px 10px; margin: 12px 0; font-size: 13px }
+.restore-stats dt { color: var(--muted) }
+.restore-stats dd { text-align: right }
 .token-form { display: grid; gap: 8px; max-width: 560px }
 .token-form .row { display: flex; gap: 8px } .token-form input { flex: 1 } .token-form small { font-size: 12px }
 

@@ -2,18 +2,25 @@
 import asyncio
 import logging
 import time
+from contextvars import ContextVar
 
 import psycopg
 from telethon import errors, functions, types
 
 from message_sync import private_contact
-from store import PostgresConnection, message_values, user_values
+from store import PostgresConnection, message_values, record_event, user_values
 
 log = logging.getLogger(__name__)
+history_rpc = ContextVar("history_rpc", default=None)
+PAGE_SIZE = 200
 
 
 def status(store, bot_id):
-    return store.one("SELECT * FROM history_restore WHERE bot_id=?", bot_id)
+    row = store.one("SELECT * FROM history_restore WHERE bot_id=?", bot_id)
+    if row is None:
+        return None
+    # The panel's clock may differ from the server's clock.
+    return {**dict(row), "retry_in": max(0, row["retry_at"] - time.time())}
 
 
 def begin(store, bot_id):
@@ -40,6 +47,41 @@ def pause(store, bot_id):
         raise ValueError("Faqat davom etayotgan tiklashni pauzaga qo‘yish mumkin.")
     store.write("UPDATE history_restore SET state='paused' WHERE bot_id=? AND state='running'", bot_id)
     return status(store, bot_id)
+
+
+def missing_ids(conn, bot_id, high, low):
+    # MTProto addresses private messages by ID within this bot's account.
+    # Match the text column directly so the (bot_id, message_id) index works.
+    ids = range(low, high + 1)
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(f"""
+        SELECT message_id FROM messages
+        WHERE bot_id=? AND message_id IN ({placeholders})
+          AND (chat_id=user_id OR chat_id IS NULL)
+    """, (bot_id, *map(str, ids)))
+    present = {row["message_id"] for row in rows}
+    return [i for i in ids if str(i) not in present]
+
+
+async def request_messages(client, ids):
+    request = functions.messages.GetMessagesRequest([types.InputMessageID(i) for i in ids])
+    token = history_rpc.set(client)
+    try:
+        return await client(request)
+    finally:
+        history_rpc.reset(token)
+
+
+def record_wait(conn, bot_id, high, seconds):
+    # A pause during the RPC must still honor Telegram's deadline on resume.
+    now = time.time()
+    changed = conn.execute("""
+        UPDATE history_restore SET retry_at=?, wait_count=wait_count+1,
+            wait_seconds=wait_seconds+?, last_wait_seconds=?
+        WHERE bot_id=? AND next_id=? AND state IN ('running','paused') AND retry_at<=?
+    """, (now + seconds, seconds, seconds, bot_id, high, now))
+    if changed.rowcount:
+        record_event(conn, bot_id, "flood_wait", f"Tarixni tiklash · {seconds} s")
 
 
 def insert_contacts(conn, bot_id, user_ids, contacts):
@@ -74,7 +116,9 @@ def insert_contacts(conn, bot_id, user_ids, contacts):
     return len(added)
 
 
-def save_batch(conn, bot_id, high, low, result):
+def save_batch(conn, bot_id, high, low, result, *, skipped=0, request_ms=None):
+    if result is None and skipped != high - low + 1:
+        raise ValueError("Missing history response")
     if isinstance(conn, PostgresConnection):
         # Yield to a concurrent live update instead of waiting on the same
         # user or message while holding locks on the rest of the page.
@@ -82,10 +126,13 @@ def save_batch(conn, bot_id, high, low, result):
     # Claim the checkpoint before saving any rows. This update locks the job
     # until the writer commits the messages and counters in the same transaction.
     claimed = conn.execute("""
-        UPDATE history_restore SET next_id=?, state=?, retry_at=0
+        UPDATE history_restore SET next_id=?, state=?, retry_at=0,
+            skipped_ids=skipped_ids+?, skipped_batches=skipped_batches+?,
+            last_request_ms=COALESCE(?, last_request_ms)
         WHERE bot_id=? AND state='running' AND next_id=?
-    """, (low - 1, "complete" if low == 1 else "running", bot_id, high))
-    if not claimed.rowcount:
+    """, (low - 1, "complete" if low == 1 else "running", skipped, int(result is None),
+          request_ms, bot_id, high))
+    if not claimed.rowcount or result is None:
         return
 
     messages = {
@@ -133,29 +180,34 @@ async def restore(client, store, bot_id, writer, sleep=asyncio.sleep):
         if not row or row["state"] != "running":
             await sleep(2)
             continue
-        remaining_wait = row["retry_at"] - time.time()
-        if remaining_wait > 0:
-            await sleep(remaining_wait)
+        if row["retry_in"] > 0:
+            await sleep(row["retry_in"])
             continue
         high = row["next_id"]
-        low = max(1, high - 199)
+        low = max(1, high - PAGE_SIZE + 1)
         try:
-            result = await client(functions.messages.GetMessagesRequest(
-                [types.InputMessageID(i) for i in range(low, high + 1)]
-            ))
+            missing = await writer.submit(lambda conn: missing_ids(conn, bot_id, high, low))
+            skipped = high - low + 1 - len(missing)
+            result = request_ms = None
+            if missing:
+                started = time.monotonic()
+                result = await request_messages(client, missing)
+                request_ms = round((time.monotonic() - started) * 1000)
             delay = 0.25
             while True:
                 try:
-                    await writer.submit(lambda conn: save_batch(conn, bot_id, high, low, result))
+                    await writer.submit(lambda conn: save_batch(
+                        conn, bot_id, high, low, result, skipped=skipped, request_ms=request_ms))
                     break
                 except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected):
                     # PostgreSQL rolled the whole transaction back. Reuse the
                     # fetched page and recheck the pause flag and cursor on retry.
                     await sleep(delay)
                     delay = min(delay * 2, 5)
-        except errors.FloodWaitError as exc:
-            await asyncio.to_thread(store.write, "UPDATE history_restore SET retry_at=? WHERE bot_id=? AND next_id=?",
-                                    int(time.time()) + exc.seconds + 1, bot_id, high)
+        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as exc:
+            seconds = max(1, exc.seconds)
+            await writer.submit(lambda conn: record_wait(conn, bot_id, high, seconds))
+            continue
         except (psycopg.OperationalError, psycopg.InterfaceError):
             # The supervisor will reopen the job at its committed checkpoint.
             raise
@@ -165,4 +217,7 @@ async def restore(client, store, bot_id, writer, sleep=asyncio.sleep):
                 UPDATE history_restore SET state='error', error=?
                 WHERE bot_id=? AND state='running' AND next_id=?
             """, type(exc).__name__, bot_id, high)
-        await sleep(1)
+            continue
+        # Keep the usual spacing between RPCs. Local pages only need to yield
+        # briefly so a long contiguous archive doesn't monopolize the pool.
+        await sleep(1 if missing else 0.02)

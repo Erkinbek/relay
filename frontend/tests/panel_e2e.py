@@ -58,6 +58,15 @@ class Panel(unittest.TestCase):
         limit = int(query.get("limit", [100])[0])
         if path == "/bots":
             data = [BOT]
+        elif path == "/bots/b/history":
+            data = self.history
+        elif path == "/bots/b/health":
+            data = {"pts": 42, "cursor_updated_at": NOW.isoformat(), "flood_waits": 1,
+                    "last_flood_wait": NOW.isoformat(), "interval": 1}
+        elif path == "/bots/b/log":
+            data = [{"id": 1, "at": NOW.isoformat(), "kind": "flood_wait", "detail": "Tarixni tiklash · 30 s"}]
+        elif path == "/bots/b/gaps":
+            data = []
         elif path == "/counts":
             data = {"unanswered": 201}
         elif path == "/settings":
@@ -125,6 +134,30 @@ class Panel(unittest.TestCase):
 
     def nav(self, label):
         self.page.locator(".side-nav").get_by_role("button", name=label, exact=True).click()
+
+    def test_history_progress_and_wait_countdown(self):
+        p = self.page
+        self.history = {"state": "running", "upper_id": 900, "next_id": 500, "added_users": 0,
+                        "added_messages": 1, "skipped_ids": 399, "skipped_batches": 1,
+                        "last_request_ms": 135, "retry_at": 0, "retry_in": 30, "wait_count": 2,
+                        "last_wait_seconds": 30, "wait_seconds": 58}
+        p.locator(".side-bots button").first.click()
+        panel = p.locator(".restore")
+        expect(panel.get_by_role("progressbar")).to_have_attribute("value", "400")
+        expect(panel).to_contain_text("400 / 900 ID")
+        self.assertIn(panel.locator(".restore-progress strong").inner_text(), ("44,444%", "44.444%"))
+        expect(panel).to_contain_text("399")
+        expect(panel).to_contain_text("2 marta · 58 s")
+        expect(panel).to_contain_text("135 ms")
+        expect(p.locator(".log")).to_contain_text("Tarixni tiklash · 30 s")
+        expect(panel.get_by_role("timer")).to_contain_text("30 s")
+        p.clock.fast_forward(2100)
+        expect(panel.get_by_role("timer")).to_contain_text("28 s")
+        self.history.update(state="complete", next_id=0, retry_in=0)
+        p.clock.fast_forward(4100)
+        expect(panel.get_by_role("timer")).to_have_count(0)
+        expect(panel).to_contain_text("Tiklash yakunlandi.")
+        expect(panel).to_contain_text("100%")
 
     def test_chart_and_user_paging(self):
         p = self.page

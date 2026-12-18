@@ -96,6 +96,45 @@ def test_concurrent_confirmations_create_one_campaign(pg_store):
     assert pg_store.one("SELECT COUNT(*) FROM outbox")[0] == 2
 
 
+async def test_history_upgrade_and_precheck_on_postgres(pg_url):
+    with psycopg.connect(pg_url) as conn:
+        conn.execute("""CREATE TABLE history_restore (
+            bot_id TEXT PRIMARY KEY, upper_id BIGINT NOT NULL, next_id BIGINT NOT NULL,
+            state TEXT NOT NULL, added_users BIGINT NOT NULL DEFAULT 0,
+            added_messages BIGINT NOT NULL DEFAULT 0, retry_at DOUBLE PRECISION NOT NULL DEFAULT 0, error TEXT
+        )""")
+        conn.execute("""INSERT INTO history_restore(bot_id,upper_id,next_id,state,added_messages)
+                        VALUES ('a',801,401,'running',320)""")
+    store = Store(pg_url)
+    pool = WriterPool(store, "history", max_batch=1)
+    writer = pool.open("a")
+    store.write("""INSERT INTO messages(bot_id,user_id,chat_id,message_id,text)
+                   SELECT 'a','7','7',i::text,'live' FROM generate_series(1,401) i WHERE i<>5""")
+    client = FakeClient([SimpleNamespace(messages=[msg(5, 7)], users=[])])
+
+    async def step(delay):
+        if history_restore.status(store, "a")["state"] != "running":
+            raise asyncio.CancelledError
+
+    try:
+        await writer.submit(lambda c: history_restore.record_wait(c, "a", 401, 30))
+        assert history_restore.status(store, "a")["retry_in"] > 0
+        assert store.one("SELECT COUNT(*) FROM bot_events WHERE kind='flood_wait'")[0] == 1
+        store.write("UPDATE history_restore SET retry_at=0 WHERE bot_id='a'")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(history_restore.restore(client, store, "a", writer, sleep=step), 5)
+        assert [[item.id for item in request.id] for request in client.requests] == [[5]]
+        row = history_restore.status(store, "a")
+        assert (row["state"], row["next_id"], row["added_messages"]) == ("complete", 0, 321)
+        assert (row["skipped_ids"], row["skipped_batches"], row["wait_count"]) == (400, 2, 1)
+        assert store.one("SELECT COUNT(*) FROM messages WHERE text='live'")[0] == 400
+        assert store.one("SELECT to_regclass('messages_restore_lookup') IS NOT NULL")[0]
+    finally:
+        await writer.close()
+        pool.close()
+        store.db.close()
+
+
 def test_postgres_history_pause_and_counters(pg_store):
     store = pg_store
     store.write("INSERT INTO history_restore(bot_id, upper_id, next_id, state) VALUES ('b', 200, 200, 'running')")

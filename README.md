@@ -22,9 +22,24 @@ Batafsil: [`docs/2026-12-15-relay-dizayn.md`](docs/2026-12-15-relay-dizayn.md).
 
 ## Bir nechta bot tarixini tiklash
 
-Har bir botda “Tarixni tiklash”ni alohida bosish mumkin. Botlar Telegram’dan bir vaqtda
-200 tagacha xabar ID’sini so‘raydi. Har biri paketni saqlagach bir soniya kutadi.
-Pauzadan keyin o‘sha bot saqlangan joyidan davom etadi.
+Har bir botda “Tarixni tiklash”ni alohida bosish mumkin. Relay bir safar 200 tagacha ID’ni
+shu botning bazadagi shaxsiy xabarlari bilan solishtiradi. Hammasi mavjud bo‘lsa, Telegram’ga
+so‘rov yubormay keyingi paketga o‘tadi. Qisman saqlangan paketda faqat yetishmayotgan ID’larni
+so‘raydi. Muvaffaqiyatli so‘rovdan keyin bir soniya kutadi. Pauzadan yoki qayta ishga
+tushirishdan keyin oxirgi saqlangan joyidan davom etadi.
+
+Bot sahifasida tekshirilgan ID’lar, qayta so‘ralmagan ID va to‘liq paketlar soni, oxirgi
+muvaffaqiyatli Telegram so‘rovining davomiyligi ko‘rinadi. Telegram kutishni talab qilsa,
+Relay muddatni bazada saqlaydi, ulanish jurnaliga yozadi va qolgan vaqtni panelda ko‘rsatadi.
+Jami kutish soniyalari Telegram belgilagan muddatlar yig‘indisi. Yangi hisoblagichlar
+yangilanishdan boshlab yuritiladi. Avval tiklangan xabarlar soni va progress saqlanadi.
+
+Katta PostgreSQL bazasida yangilashdan oldin yozuvlarni to‘xtatmasdan yangi indeksni
+yaratish mumkin. Buyruqni alohida, tranzaksiyadan tashqarida bajaring.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_restore_lookup ON messages(bot_id, message_id);
+```
 
 Bitta Relay jarayoni PostgreSQL’da jonli yozuvlar uchun 4 tagacha va tarix hamda media
 uchun yana 4 tagacha ulanish ishlatadi. API va boshqa so‘rovlar uchun 8 tagacha ulanish bor.

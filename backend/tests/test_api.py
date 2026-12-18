@@ -1,6 +1,19 @@
 AUTH = {"Authorization": "Bearer k"}
 
 
+def test_history_exposes_progress_and_server_relative_wait(client, db):
+    import time
+
+    db.execute("INSERT INTO bots (id, name, token_enc) VALUES ('b','n','x')")
+    db.execute("""INSERT INTO history_restore(bot_id, upper_id, next_id, state, skipped_ids, skipped_batches,
+                  wait_count, wait_seconds, last_wait_seconds, last_request_ms, retry_at)
+                  VALUES ('b',900,500,'running',399,1,2,58,30,135,?)""", (time.time() + 30,))
+    row = client.get("/api/bots/b/history", headers=AUTH).json()
+    assert (row["skipped_ids"], row["skipped_batches"], row["last_request_ms"]) == (399, 1, 135)
+    assert (row["wait_count"], row["wait_seconds"], row["last_wait_seconds"]) == (2, 58, 30)
+    assert 25 < row["retry_in"] <= 30
+
+
 def test_gaps_endpoint(client, db):
     db.execute("INSERT INTO bots (id, name, token_enc) VALUES ('b','n','x')")
     db.execute("INSERT INTO gaps(bot_id, scope, from_pts, to_pts, reason) VALUES ('b','common',1,9,'DifferenceTooLong')")

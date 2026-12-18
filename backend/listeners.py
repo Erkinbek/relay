@@ -5,7 +5,7 @@ import os
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
-from history_restore import restore
+from history_restore import history_rpc, restore
 from media_backfill import backfill_media
 from message_sync import CURRENT_DELAY, reconcile
 from outbox import run_outbox
@@ -24,8 +24,17 @@ class IdentityMismatch(Exception):
     """The token logged in as a different bot than the one it is stored for."""
 
 
+class RelayClient(TelegramClient):
+    @TelegramClient.flood_sleep_threshold.getter
+    def flood_sleep_threshold(self):
+        # Telethon 1.x checks the client property again when an RPC fails.
+        # Surface short waits to the restore task without changing the shared
+        # session's behavior for concurrent sync, media or outgoing requests.
+        return 0 if history_rpc.get() is self else super().flood_sleep_threshold
+
+
 class Listeners:
-    def __init__(self, store, api_id, api_hash, key, client_factory=TelegramClient, sleep=asyncio.sleep):
+    def __init__(self, store, api_id, api_hash, key, client_factory=RelayClient, sleep=asyncio.sleep):
         self.store = store
         self.api_id = api_id
         self.api_hash = api_hash

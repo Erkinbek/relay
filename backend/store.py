@@ -281,6 +281,7 @@ class Store:
             self.add_column("outbox", "request_id", "TEXT")
             self.add_column("campaigns", "request_id", "TEXT")
             self.add_column("campaigns", "audience_version", "TEXT")
+            self._history_schema()
             self._additional_indexes()
             self.add_column("updates", "payload_json", "TEXT")
             # Update dedupe used to compare every stored payload of the bot, so each insert got
@@ -442,6 +443,7 @@ class Store:
         ):
             self.db.execute(statement)
 
+        self._history_schema()
         self._additional_indexes()
         self.db.execute("""CREATE INDEX IF NOT EXISTS messages_thread_order
                            ON messages(bot_id, user_id, (message_id::bigint) DESC)""")
@@ -461,6 +463,25 @@ class Store:
         self.db.execute("""INSERT INTO cursors (bot_id, scope, pts, qts, date)
                            SELECT bot_id, 'common', pts, qts, date FROM message_cursor
                            ON CONFLICT DO NOTHING""")
+
+    def _history_schema(self):
+        # Existing restores keep their checkpoint and counters on upgrade.
+        for name, definition in (
+            ("skipped_ids", "BIGINT NOT NULL DEFAULT 0"),
+            ("skipped_batches", "BIGINT NOT NULL DEFAULT 0"),
+            ("wait_count", "BIGINT NOT NULL DEFAULT 0"),
+            ("wait_seconds", "BIGINT NOT NULL DEFAULT 0"),
+            ("last_wait_seconds", "BIGINT NOT NULL DEFAULT 0"),
+            ("last_request_ms", "BIGINT"),
+        ):
+            if self.is_postgres:
+                self.db.execute(f"ALTER TABLE history_restore ADD COLUMN IF NOT EXISTS {name} {definition}")
+            else:
+                self.add_column("history_restore", name, definition)
+        # GetMessages addresses private messages without a chat ID. Keep the
+        # separate composite unique index for inserts racing live collection.
+        self.db.execute("""CREATE INDEX IF NOT EXISTS messages_restore_lookup
+                           ON messages(bot_id, message_id)""")
 
     def _additional_indexes(self):
         self.db.execute("""CREATE INDEX IF NOT EXISTS pending_media ON messages(bot_id, id DESC)
