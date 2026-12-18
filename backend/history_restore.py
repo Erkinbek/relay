@@ -196,6 +196,7 @@ def save_batch(conn, bot_id, high, low, result, *, skipped=0, request_ms=None):
 
 async def restore(client, store, bot_id, writer, sleep=asyncio.sleep, *, control=None):
     """Advance only after a complete batch and its contacts are committed."""
+    adaptive = control is not None and control.adaptive
     while True:
         row = await asyncio.to_thread(status, store, bot_id)
         if not row or row["state"] != "running":
@@ -212,17 +213,17 @@ async def restore(client, store, bot_id, writer, sleep=asyncio.sleep, *, control
             await sleep(row["retry_in"])
             continue
         high = row["next_id"]
-        target = control.size if control is not None else PAGE_SIZE
+        target = control.size if adaptive else PAGE_SIZE
         try:
             low, missing = await writer.submit(lambda conn: plan_page(
-                conn, bot_id, high, target, control is not None))
+                conn, bot_id, high, target, adaptive))
             skipped = high - low + 1 - len(missing)
             result = request_ms = None
             if missing:
                 started = time.monotonic()
                 result = await request_messages(client, missing, control=control)
                 request_ms = round((time.monotonic() - started) * 1000)
-                if control is not None and {m.id for m in result.messages} != set(missing):
+                if adaptive and {m.id for m in result.messages} != set(missing):
                     # MessageEmpty explicitly accounts for deleted messages.
                     # Never commit past an ID omitted from an incomplete reply.
                     raise ValueError("Incomplete history response")
@@ -231,7 +232,7 @@ async def restore(client, store, bot_id, writer, sleep=asyncio.sleep, *, control
                 try:
                     added = await writer.submit(lambda conn: save_batch(
                         conn, bot_id, high, low, result, skipped=skipped, request_ms=request_ms))
-                    if control is not None and added is not None:
+                    if adaptive and added is not None:
                         control.committed(high - low + 1, len(missing), added)
                     break
                 except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected):

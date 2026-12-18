@@ -1,4 +1,6 @@
 """Browser regressions against the built panel. Every request is intercepted."""
+import base64
+import json
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -33,6 +35,7 @@ class Panel(unittest.TestCase):
         self.page = self.browser.new_page(viewport={"width": 1440, "height": 900}, timezone_id="Asia/Tashkent")
         self.addCleanup(self.page.close)
         self.errors, self.sends, self.campaigns, self.resolves = [], [], [], []
+        self.media, self.downloads = {}, []
         self.old_page, self.event_calls = None, 0
         self.page.on("pageerror", lambda exc: self.errors.append(str(exc)))
         self.page.route("**/*", self.respond)
@@ -101,6 +104,21 @@ class Panel(unittest.TestCase):
                 return route.fulfill(status=500, json={"detail": "history unavailable"})
             data = [{"id": i, "message_id": str(i), "user_id": user, "direction": "in", "text": f"Thread {user} row {i}",
                      "received_at": NOW.isoformat()} for i in range(100, 40, -1)]
+            for message in data:
+                if message["id"] in self.media:
+                    message["media_json"] = json.dumps({"type": self.media[message["id"]]})
+        elif path.startswith("/bots/b/media/"):
+            self.assertEqual(req.headers.get("authorization"), "Bearer test")
+            mid = int(path.split("/")[-1])
+            self.downloads.append(mid)
+            if self.downloads.count(mid) == 1:
+                if self.media[mid] == "voice":
+                    return route.fulfill(status=502, json={"detail": "temporary error"})
+                return route.fulfill(status=429, headers={"Retry-After": "10"}, json={"detail": "wait"})
+            if self.media[mid] == "photo":
+                image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+                return route.fulfill(content_type="image/png", body=image)
+            return route.fulfill(content_type="audio/ogg" if self.media[mid] == "voice" else "video/mp4", body=b"test")
         elif path.endswith("/resolve"):
             self.resolves.append(req.post_data_json)
             data = {"ok": True}
@@ -197,6 +215,37 @@ class Panel(unittest.TestCase):
         expect(p.locator(".selection-bar")).to_contain_text("1 ta tanlandi")
         p.locator("tbody input").first.check()
         expect(p.locator(".selection-bar")).to_contain_text("2 ta tanlandi")
+
+    def test_media_auto_retry_and_manual_retry(self):
+        p = self.page
+        self.media = {100: "photo", 99: "voice", 98: "video"}
+        self.nav("Suhbatlar")
+        p.locator(".thread").first.click()
+        expect(p.locator(".media-missing")).to_contain_text("qayta uriniladi")
+        self.assertEqual(self.downloads, [100])
+        p.get_by_role("button", name="Videoni ochish").click()
+        expect(p.locator(".media-card")).to_have_count(2)
+        expect(p.locator(".media-card").filter(has_text="Video")).to_contain_text("qayta uriniladi")
+        p.clock.fast_forward(5000)
+        self.assertEqual(self.downloads, [100, 98])
+        p.clock.fast_forward(5500)
+        expect(p.locator("img.media-img")).to_have_js_property("naturalWidth", 1)
+        expect(p.locator("video.media-video")).to_have_count(1)
+        p.get_by_role("button", name="Tinglash").click()
+        expect(p.locator(".media-error")).to_have_text("temporary error")
+        p.get_by_role("button", name="Qayta urinish").click()
+        expect(p.locator("audio.media-audio")).to_have_count(1)
+        self.assertCountEqual(self.downloads, [100, 100, 98, 98, 99, 99])
+
+    def test_media_retry_stops_on_thread_switch(self):
+        self.media = {100: "photo"}
+        self.nav("Suhbatlar")
+        self.page.locator(".thread").first.click()
+        expect(self.page.locator(".media-missing")).to_contain_text("qayta uriniladi")
+        self.page.locator(".thread").nth(1).click()
+        expect(self.page.locator(".history")).to_contain_text("history unavailable")
+        self.page.clock.fast_forward(12000)
+        self.assertEqual(self.downloads, [100])
 
     def test_thread_switch_and_interrupted_send(self):
         self.nav("Suhbatlar")

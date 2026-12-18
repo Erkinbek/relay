@@ -88,27 +88,59 @@ function useFile(apiKey: string, bot: string, messageId: string, thumb: boolean,
   const [url, setUrl] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [wait, setWait] = useState(0);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    setUrl('');
+    setError('');
+    setWait(0);
+    setLoading(enabled);
     if (!enabled) return;
     const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
     let made = '';
-    setLoading(true);
-    setError('');
-    fetch('/api/bots/' + bot + '/media/' + messageId + (thumb ? '?thumb=true' : ''),
-      { headers: { Authorization: 'Bearer ' + apiKey }, signal: controller.signal })
-      .then(async response => {
+    async function load(retries: number) {
+      try {
+        const response = await fetch('/api/bots/' + bot + '/media/' + messageId + (thumb ? '?thumb=true' : ''),
+          { headers: { Authorization: 'Bearer ' + apiKey }, signal });
+        if (signal.aborted) return;
+        const seconds = Number(response.headers.get('Retry-After'));
+        if (response.status === 429 && seconds > 0 && seconds <= 120 && retries < 3) {
+          const deadline = Date.now() + seconds * 1000;
+          function tick() {
+            if (signal.aborted) return;
+            const left = deadline - Date.now();
+            setWait(Math.max(0, Math.ceil(left / 1000)));
+            if (left > 0) timer = window.setTimeout(tick, Math.min(1000, left));
+            else void load(retries + 1);
+          }
+          tick();
+          return;
+        }
         if (!response.ok) {
           const body = await response.json().catch(() => null);
           throw Error(typeof body?.detail === 'string' ? body.detail : 'Fayl ochilmadi (' + response.status + ')');
         }
-        made = URL.createObjectURL(await response.blob());
+        const blob = await response.blob();
+        if (signal.aborted) return;
+        made = URL.createObjectURL(blob);
         setUrl(made);
-      })
-      .catch(cause => { if (!controller.signal.aborted) setError((cause as Error).message); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => { controller.abort(); if (made) URL.revokeObjectURL(made); };
-  }, [apiKey, bot, messageId, thumb, enabled]);
-  return { url, error, loading };
+      } catch (cause) {
+        if (signal.aborted) return;
+        setError((cause as Error).message);
+      }
+      setLoading(false);
+    }
+    void load(0);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [apiKey, bot, messageId, thumb, enabled, attempt]);
+  return { url, error, loading, waiting: wait > 0 ? wait + ' s dan keyin qayta uriniladi' : '',
+    retry: () => setAttempt(value => value + 1) };
 }
 
 type Props = { apiKey: string; bot: string; messageId: string; media: Media };
@@ -120,7 +152,11 @@ function FileError({ text }: { text: string }) {
 function AutoImage({ apiKey, bot, messageId, media, thumb = false }: Props & { thumb?: boolean }) {
   const file = useFile(apiKey, bot, messageId, thumb, true);
   const ratio = media.w && media.h ? media.w + ' / ' + media.h : undefined;
-  if (file.error) return <div className="media-missing" style={{ aspectRatio: ratio }}><ImageOff size={20}/><FileError text={file.error}/></div>;
+  if (file.waiting) return <div className="media-missing" style={{ aspectRatio: ratio }}><small>{file.waiting}</small></div>;
+  if (file.error) return <div className="media-missing" style={{ aspectRatio: ratio }}>
+    <ImageOff size={20}/><FileError text={file.error}/>
+    <button className="quiet small" onClick={file.retry}>Qayta urinish</button>
+  </div>;
   if (!file.url) return <div className="media-loading" style={{ aspectRatio: ratio ?? '4 / 3' }}/>;
   return <a href={file.url} target="_blank" rel="noreferrer"><img className="media-img" src={file.url} alt="Rasm" style={{ aspectRatio: ratio }}/></a>;
 }
@@ -140,9 +176,12 @@ function OnDemand({ apiKey, bot, messageId, media, kind }: Props & { kind: 'vide
     <span className="media-text">
       <strong>{media.type === 'audio' && media.title ? [media.performer, media.title].filter(Boolean).join(' — ') : mediaLabel(media)}</strong>
       <small>{[media.duration ? duration(media.duration) : '', bytes(media.size)].filter(Boolean).join(' · ')}</small>
+      {file.waiting && <small>{file.waiting}</small>}
       {file.error && <FileError text={file.error}/>}
     </span>
-    <button className="quiet small" disabled={file.loading} onClick={() => setOpen(true)}><Play size={13}/>{file.loading ? 'Yuklanmoqda…' : label}</button>
+    <button className="quiet small" disabled={file.loading} onClick={open ? file.retry : () => setOpen(true)}>
+      <Play size={13}/>{file.loading ? 'Yuklanmoqda…' : file.error ? 'Qayta urinish' : label}
+    </button>
   </div>;
 }
 
@@ -161,8 +200,11 @@ function DocumentCard({ apiKey, bot, messageId, media }: Props) {
     <span className="media-icon"><FileText size={18}/></span>
     <span className="media-text"><strong>{media.file_name || 'Fayl'}</strong>
       <small>{[bytes(media.size), media.mime].filter(Boolean).join(' · ')}</small>
+      {file.waiting && <small>{file.waiting}</small>}
       {file.error && <FileError text={file.error}/>}</span>
-    <button className="quiet small" disabled={file.loading} onClick={() => setWant(true)}><Download size={13}/>{file.loading ? '…' : 'Yuklab olish'}</button>
+    <button className="quiet small" disabled={file.loading} onClick={want ? file.retry : () => setWant(true)}>
+      <Download size={13}/>{file.loading ? '…' : file.error ? 'Qayta urinish' : 'Yuklab olish'}
+    </button>
   </div>;
 }
 

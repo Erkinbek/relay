@@ -17,9 +17,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
+from telethon import errors
 from telethon.errors import RPCError
-from telethon import functions
-from telethon.tl import types as tl
 from telethon.tl.types import InputPeerUser
 
 import broadcasts
@@ -231,7 +230,7 @@ def history_response(bot_id, row):
     if not row:
         return {"state": "idle"}
     control = app.state.listeners.controls.get(bot_id)
-    if control is not None:
+    if control is not None and control.adaptive:
         return {**row, "adaptive": control.metrics(row)}
     return row
 
@@ -319,6 +318,8 @@ def gaps(bot_id: str):
 
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
+STALE_REFERENCE = (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError,
+                   errors.FileReferenceEmptyError, errors.FilerefUpgradeNeededError)
 
 
 def sniff(data, fallback):
@@ -331,40 +332,56 @@ def sniff(data, fallback):
     return fallback or "application/octet-stream"
 
 
+async def download_file(client, media, thumb, source):
+    if media is None:
+        raise HTTPException(404, "Fayl topilmadi yoki o‘chirilgan")
+    document = getattr(media, "document", None)
+    size = getattr(document, "size", 0)
+    if not thumb and size > MAX_MEDIA_BYTES:
+        raise HTTPException(413, f"Fayl juda katta ({size // (1024 * 1024)} MB) — uni Telegram’da oching")
+    # Passing the media alone keeps any reference refresh on our scheduled path.
+    data = await client.download_media(media, file=bytes, thumb=-1 if thumb else None)
+    if not data:
+        raise HTTPException(404, "Bu xabar uchun fayl yo‘q")
+    mime = None if thumb else getattr(document, "mime_type", None)
+    return Response(content=data, media_type=sniff(data, mime),
+                    headers={"Cache-Control": "private, max-age=86400", "X-Media-Source": source})
+
+
 @api.get("/bots/{bot_id}/media/{message_id}")
 async def media_file(bot_id: str, message_id: int, thumb: bool = False):
-    """Fetch one message's file from Telegram on demand; nothing is stored."""
-    get_bot(bot_id)
+    """Use this bot's recent file reference without re-fetching the message."""
     client = app.state.listeners.clients.get(bot_id)
-    if not client or not client.is_connected():
+    control = app.state.listeners.controls.get(bot_id)
+    if not client or not client.is_connected() or control is None:
+        get_bot(bot_id)
         raise HTTPException(409, "Faylni ko‘rish uchun botni ishga tushiring")
+    refs = control.media
+
+    async def fetch(ids):
+        return await history_restore.request_messages(client, ids, control=control, source="preview")
+
     try:
-        control = app.state.listeners.controls.get(bot_id)
-        if control is None:
-            result = await client(functions.messages.GetMessagesRequest([tl.InputMessageID(message_id)]))
-        else:
-            result = await history_restore.request_messages(client, [message_id], control=control, source="preview")
+        media = refs.get(message_id)
+        if media is not None:
+            source = "live" if message_id in refs.live else "cache"
+            try:
+                with control.downloading():
+                    return await download_file(client, media, thumb, source)
+            except STALE_REFERENCE:
+                refs.discard(message_id)
+        control.prioritize_preview()
+        media = await refs.lookup(message_id, fetch)
+        with control.downloading():
+            return await download_file(client, media, thumb, "telegram")
     except (Deferred, *FLOODS) as exc:
         seconds = max(1, math.ceil(exc.seconds))
         raise HTTPException(429, f"{seconds} soniyadan keyin qayta urinib ko‘ring",
                             headers={"Retry-After": str(seconds)}) from None
     except (RPCError, OSError) as exc:
+        if isinstance(exc, STALE_REFERENCE):
+            refs.discard(message_id)
         raise HTTPException(502, f"Telegram faylni bermadi ({type(exc).__name__})") from None
-    message = next((m for m in result.messages if isinstance(m, tl.Message) and m.media), None)
-    if message is None:
-        raise HTTPException(404, "Fayl topilmadi yoki o‘chirilgan")
-    document = getattr(message.media, "document", None)
-    if not thumb and document is not None and document.size > MAX_MEDIA_BYTES:
-        raise HTTPException(413, f"Fayl juda katta ({document.size // (1024 * 1024)} MB) — uni Telegram’da oching")
-    try:
-        data = await client.download_media(message, file=bytes, thumb=-1 if thumb else None)
-    except (RPCError, OSError) as exc:
-        raise HTTPException(502, f"Telegram faylni bermadi ({type(exc).__name__})") from None
-    if not data:
-        raise HTTPException(404, "Bu xabar uchun fayl yo‘q")
-    mime = None if thumb else getattr(document, "mime_type", None)
-    return Response(content=data, media_type=sniff(data, mime),
-                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 SEND_WAIT = 12

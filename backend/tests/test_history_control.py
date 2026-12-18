@@ -123,6 +123,11 @@ async def test_flood_applies_to_history_and_media_but_only_for_one_bot(control, 
     other = HistoryControl(clock=lambda: clock.now)
     assert await request_messages(FakeClient(["other"]), [1], control=other, source="preview") == "other"
     clock.now = 30
+    for source in ("history", "backfill"):
+        with pytest.raises(Deferred):
+            await request_messages(bot, [1], control=control, source=source)
+    # If the browser closed, the reservation must expire on its own.
+    clock.now = 34
     assert await request_messages(bot, [1], control=control) == "ok"
     slower = control.interval
     clock.now += slower
@@ -163,8 +168,27 @@ async def test_busy_history_does_not_lock_live_poller(store, writer, control):
     finally:
         release.set()
         await history
-        with pytest.raises(Deferred):
-            await preview
+        await preview
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+async def test_previews_skip_background_pacing_and_win_after_flood(clock, adaptive):
+    control = HistoryControl(adaptive=adaptive, clock=lambda: clock.now)
+    control.live_finished("empty", 30, False)
+    bot = FakeClient(["page", errors.FloodWaitError(request=None, capture=12), "file", "next"])
+    assert await request_messages(bot, [1], control=control) == "page"
+    with pytest.raises(errors.FloodWaitError):
+        await request_messages(bot, [2], control=control, source="preview")
+    clock.now = 12
+    with pytest.raises(Deferred):
+        await request_messages(bot, [3], control=control)
+    assert await request_messages(bot, [2], control=control, source="preview") == "file"
+    clock.now = 17
+    with control.downloading():
+        for source in ("history", "backfill"):
+            with pytest.raises(Deferred):
+                await request_messages(bot, [3], control=control, source=source)
+    assert await request_messages(bot, [3], control=control) == "next"
 
 
 async def test_history_yields_for_backlog_slow_or_overdue_live_poll(store, writer, control, clock):

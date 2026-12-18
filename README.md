@@ -41,6 +41,20 @@ yaratish mumkin. Buyruqni alohida, tranzaksiyadan tashqarida bajaring.
 CREATE INDEX CONCURRENTLY IF NOT EXISTS messages_restore_lookup ON messages(bot_id, message_id);
 ```
 
+### Jonli xabarlar va media
+
+Barcha botlarda yangi xabarlar va panelda fayl ochish tarixni tiklashdan ustun turadi.
+Har bir bot yangi xabar bazaga yozilgandan keyin rasm, video, audio va hujjatni yuklash
+uchun Telegram bergan ma’lumotni tezkor xotirada bir soatgacha ishlatadi. Jonli xabarlar
+va avval ochilgan eski fayllar uchun alohida 512 tadan joy ajratiladi. Ulanish uzilganda
+bu ma’lumotlar tozalanadi. Faylning o‘zi faqat panel so‘raganda yuklanadi.
+
+Shu sababli yangi faylni ochish uchun odatda `messages.getMessages` kerak bo‘lmaydi.
+Havola eskirsa yoki topilmasa, bir vaqtda so‘ralgan xabarlar birlashtiriladi. Telegram
+kutishni talab qilsa, kutish tugagach panelga birinchi navbat beriladi. Panel
+`Retry-After` 120 soniyagacha bo‘lsa, uch martagacha avtomatik qayta urinadi.
+Fayl yuklanayotganda shu botning fon vazifalari keyingi so‘rovni kutib turadi.
+
 ### Moslashuvchan tiklash
 
 Sinov rejimini alohida botda yoqish uchun `backend/.env` faylida `HISTORY_ADAPTIVE_BOT_IDS`

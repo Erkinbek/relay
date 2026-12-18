@@ -160,6 +160,7 @@ async def pull_once(client, store, writer, bot_id, *, control=None):
 
     await writer.submit(op)
     if control is not None:
+        control.media.committed(messages, others)
         # Check only after the live transaction commits. A late incoming
         # message temporarily yields background capacity to the live poller.
         now = datetime.now(timezone.utc).timestamp()

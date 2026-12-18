@@ -212,7 +212,7 @@ async def test_worker_exit_restarts_without_parallel_outboxes(store, monkeypatch
     started_again = asyncio.Event()
     active, attempts, waits = [], [], []
 
-    async def idle(*args):
+    async def idle(*args, **kwargs):
         await asyncio.Event().wait()
 
     async def outbox(client, *args):
@@ -292,7 +292,7 @@ async def test_each_bot_owns_and_drains_two_independent_queues(store, monkeypatc
     ready = asyncio.Event()
 
     def capture(kind, bot_position, writer_position):
-        async def worker(*args):
+        async def worker(*args, **kwargs):
             queues[args[bot_position], kind] = args[writer_position]
             if len(queues) == 8:
                 ready.set()

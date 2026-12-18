@@ -94,10 +94,15 @@ class MediaTelegram:
 
 def test_media_file_is_served(client, db):
     import app as backend
+    from history_control import HistoryControl
     db.execute("INSERT INTO bots (id, name, token_enc) VALUES ('b','n','x')")
     backend.app.state.listeners.clients["b"] = MediaTelegram()
+    backend.app.state.listeners.controls["b"] = HistoryControl(adaptive=False)
     r = client.get("/api/bots/b/media/31", headers=AUTH)
     assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content.startswith(b"\xff\xd8")
+    assert r.headers["x-media-source"] == "telegram"
+    assert client.get("/api/bots/b/media/31", headers=AUTH).headers["x-media-source"] == "cache"
+    assert client.get("/api/bots/b/media/32", headers=AUTH).status_code == 404
 
 
 def test_only_the_selected_bot_shares_media_limits_and_exposes_metrics(client, db):

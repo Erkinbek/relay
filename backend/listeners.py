@@ -149,19 +149,16 @@ class Listeners:
             writers.append(live)
             background = self.background_writes.open(bot_id)
             writers.append(background)
+            job = await asyncio.to_thread(history_status, self.store, bot_id)
+            control = HistoryControl(job["retry_in"] if job else 0, adaptive=bot_id in self.adaptive_ids)
+            self.controls[bot_id] = control
             self.clients[bot_id] = client
             self.store.status(bot_id, "running")
             wakeup = self.wakeups.setdefault(bot_id, asyncio.Event())
-            options = {}
-            if bot_id in self.adaptive_ids:
-                job = await asyncio.to_thread(history_status, self.store, bot_id)
-                control = HistoryControl(job["retry_in"] if job else 0)
-                self.controls[bot_id] = control
-                options["control"] = control
             workers = [
-                asyncio.create_task(reconcile(client, self.store, live, bot_id, **options), name="sync"),
-                asyncio.create_task(restore(client, self.store, bot_id, background, **options), name="history"),
-                asyncio.create_task(backfill_media(client, self.store, background, bot_id, **options), name="media"),
+                asyncio.create_task(reconcile(client, self.store, live, bot_id, control=control), name="sync"),
+                asyncio.create_task(restore(client, self.store, bot_id, background, control=control), name="history"),
+                asyncio.create_task(backfill_media(client, self.store, background, bot_id, control=control), name="media"),
                 asyncio.create_task(run_outbox(client, self.store, live, bot_id, wakeup), name="outbox"),
             ]
             self.event(bot_id, "connected", "pull-only: receive_updates o‘chiq, faqat getDifference")

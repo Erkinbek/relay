@@ -1,9 +1,12 @@
-"""Per-bot scheduling for optional adaptive history imports."""
+"""Per-bot scheduling for live sync, file previews and background imports."""
 import asyncio
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from telethon import errors
+
+from media_access import MediaReferences
 
 
 SIZES = (200, 150, 100, 50)
@@ -26,10 +29,14 @@ class Minute:
 
 
 class HistoryControl:
-    def __init__(self, retry_in=0, *, clock=time.monotonic):
+    def __init__(self, retry_in=0, *, adaptive=True, clock=time.monotonic):
         self.clock = clock
+        self.adaptive = adaptive
+        self.media = MediaReferences(clock)
+        self.downloads = 0
         self.lock = asyncio.Lock()
-        self.ready = clock() + retry_in
+        self.ready = self.flood_until = clock() + retry_in
+        self.preview_until = 0
         self.interval = 1.0
         self.throttled = False
         self.live_busy = False
@@ -55,31 +62,53 @@ class HistoryControl:
         # Never make live sync acquire the history/media lock. Yield before
         # the next scheduled poll, during catch-up and after slow deliveries.
         now = self.clock()
-        return (not self.live_ok or self.live_busy or now < self.recover_at
+        return (not self.live_ok or self.live_busy or self.downloads > 0 or now < self.recover_at
                 or now >= self.live_due - 0.25)
+
+    @contextmanager
+    def downloading(self):
+        self.downloads += 1
+        try:
+            yield
+        finally:
+            self.downloads -= 1
+
+    def prioritize_preview(self):
+        # Leave time for the browser's rounded Retry-After and network latency.
+        # A closed tab cannot reserve the next slot indefinitely.
+        now = self.clock()
+        until = self.flood_until + 4 if self.flood_until > now else now + 1
+        self.preview_until = max(self.preview_until, until)
 
     async def request(self, source, operation):
         # Serialize only messages.getMessages for this bot. Release the lock
         # before sleeping, downloading a file or writing to PostgreSQL.
+        preview = source == "preview"
         async with self.lock:
-            if source != "preview" and self.protecting_live():
+            if not preview and self.protecting_live():
                 raise Deferred(0.5)
-            remaining = self.ready - self.clock()
+            # File lookups ignore local background pacing, never a Telegram wait.
+            if preview:
+                self.prioritize_preview()
+            deadline = self.flood_until if preview else max(self.ready, self.preview_until)
+            remaining = deadline - self.clock()
             if remaining > 0:
                 raise Deferred(remaining)
             try:
                 result = await operation()
             except FLOODS as exc:
-                self.ready = self.clock() + max(1, exc.seconds)
-                if source == "history":
+                self.ready = self.flood_until = self.clock() + max(1, exc.seconds)
+                if preview:
+                    self.prioritize_preview()
+                if source == "history" and self.adaptive:
                     self.throttled = True
                     self.interval = min(6.0, self.interval + min(1.0, exc.seconds / 10))
                 raise
-            if source == "history":
+            if source == "history" and self.adaptive:
                 if not self.throttled:
                     self.interval = max(1.0, self.interval * 0.8)
                 self.throttled = False
-            self.ready = self.clock() + (self.interval if source == "history" else 1)
+            self.ready = max(self.ready, self.clock() + (self.interval if source == "history" else 1))
             return result
 
     def idle(self):
@@ -140,7 +169,7 @@ class HistoryControl:
             "batch_size": self.size, "interval": round(self.interval, 2),
             "sampling": len(self.scores) < len(SIZES), "rates_by_size": self.scores,
             "protecting_live": self.protecting_live(),
-            "next_request_in": max(0, self.ready - now),
+            "next_request_in": max(0, max(self.ready, self.preview_until) - now),
             "sample_seconds": int(elapsed),
             "ids_per_hour": round(3600 * checked / elapsed) if measuring else None,
             "messages_per_hour": round(3600 * added / elapsed) if measuring else None,
