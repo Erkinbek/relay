@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, Clock, Plus, Search } from 'lucide-react';
 import { request, usePolling, type BotRow, type Overview as Data, type OverviewBot } from './api';
 import { ago, dateOf, fullDate, Loading, n, SkeletonTiles, staleMinutes, StatusBadge, timeOf } from './ui';
 import { activitySlots } from './pages';
+import { ArchiveStatistics } from './ArchiveStatistics';
 
 const ranges = [{ hours: 1, label: '1 soat' }, { hours: 24, label: '24 soat' }, { hours: 168, label: '7 kun' }];
 
@@ -132,5 +133,6 @@ export function Overview({ apiKey, bots, openBot, addBot, search, openInbox }: P
         <div className="ticks num">{chart.ticks.map(slot => <span key={slot.start}>{chart.label(slot.start)}</span>)}</div>
       </section>}
     </>}
+    <ArchiveStatistics apiKey={apiKey}/>
   </div>;
 }

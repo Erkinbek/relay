@@ -7,10 +7,11 @@ from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 
 from psycopg_pool import ConnectionPool
+from psycopg.sql import Identifier, SQL
 
 from telethon.tl import types
 
-from media import describe
+from media import FILE_TYPES_SQL, describe
 
 USER_UPSERT = """
     INSERT INTO users (bot_id, user_id, username, first_name, last_name, access_hash)
@@ -145,6 +146,10 @@ class PostgresConnection:
         with self._borrow() as conn:
             return conn.cursor().executemany(self._sql(sql), parameters)
 
+    def table_row_count(self, name):
+        with self._borrow() as conn:
+            return conn.execute(SQL("SELECT COUNT(*) FROM ONLY {}").format(Identifier(name))).fetchone()[0]
+
     def __enter__(self):
         if getattr(self._local, "active", None) is not None:
             raise RuntimeError("Nested store transaction")
@@ -275,6 +280,7 @@ class Store:
             self.add_column("messages", "sender", "TEXT")
             self.add_column("messages", "collected_at", "TEXT")
             self.add_column("messages", "media_json", "TEXT")
+            self.add_column("messages", "media_loaded_at", "TEXT")
             self.add_column("users", "blocked_at", "TEXT")
             self.add_column("outbox", "random_id", "INTEGER")
             self.add_column("conversation_state", "resolved_message_id", "TEXT")
@@ -438,6 +444,7 @@ class Store:
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender TEXT",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS collected_at TIMESTAMPTZ",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_json TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_loaded_at TIMESTAMPTZ",
             "ALTER TABLE updates ADD COLUMN IF NOT EXISTS payload_json TEXT",
             "ALTER TABLE updates ADD COLUMN IF NOT EXISTS payload_hash TEXT",
         ):
@@ -484,6 +491,8 @@ class Store:
                            ON messages(bot_id, message_id)""")
 
     def _additional_indexes(self):
+        self.db.execute(f"""CREATE INDEX IF NOT EXISTS messages_media_library ON messages(id DESC)
+                            WHERE media_type IN {FILE_TYPES_SQL}""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS pending_media ON messages(bot_id, id DESC)
                            WHERE media_type IS NOT NULL AND media_json IS NULL""")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS outbox_request ON outbox(request_id)")

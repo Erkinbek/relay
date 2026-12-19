@@ -1,11 +1,13 @@
 """Read and small-write views for the admin panel: across bots, not one bot at a time."""
 import statistics
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 import message_sync
+from media import FILE_TYPES_SQL
 
 router = APIRouter()
 
@@ -191,6 +193,44 @@ def overview(request: Request, hours: int = Query(24, ge=1, le=168), bot: str | 
 @router.get("/counts")
 def counts(request: Request):
     return {"unanswered": unanswered_count(db(request))}
+
+
+@router.get("/media")
+def media_library(request: Request, bot: str | None = None,
+                  kind: Literal["photo", "video", "audio", "document", "sticker", "pending"] | None = None,
+                  loaded: bool = False, before: int | None = Query(None, ge=1),
+                  limit: int = Query(30, ge=1, le=100)):
+    store = db(request)
+    conditions = [f"m.media_type IN {FILE_TYPES_SQL}", "(m.chat_id=m.user_id OR m.chat_id IS NULL)"]
+    params = []
+    if bot is not None:
+        conditions.append("m.bot_id=?")
+        params.append(bot)
+    if loaded:
+        conditions.append("m.media_loaded_at IS NOT NULL")
+    if before is not None:
+        conditions.append("m.id<?")
+        params.append(before)
+    if kind == "pending":
+        conditions.append("m.media_json IS NULL")
+    elif kind == "photo":
+        conditions.append("m.media_type='MessageMediaPhoto'")
+    elif kind:
+        # Older archives can have just the Telegram class and no JSON yet.
+        typ = ("CASE WHEN m.media_json IS JSON OBJECT THEN m.media_json::json->>'type' END" if store.is_postgres
+               else "CASE WHEN json_valid(m.media_json) THEN json_extract(m.media_json, '$.type') END")
+        groups = {"audio": "('audio','voice')", "video": "('video','video_note','animation')",
+                  "document": "('document')", "sticker": "('sticker')"}
+        conditions.append(f"{typ} IN {groups[kind]}")
+    rows = store.all(f"""
+        SELECT m.id, m.bot_id, b.name AS bot_name, m.user_id, u.first_name, u.last_name, u.username,
+               m.message_id, m.direction, m.text, m.media_type, m.media_json, m.received_at, m.media_loaded_at
+        FROM messages m JOIN bots b ON b.id=m.bot_id
+        LEFT JOIN users u ON u.bot_id=m.bot_id AND u.user_id=m.user_id
+        WHERE {' AND '.join(conditions)}
+        ORDER BY m.id DESC LIMIT ?
+    """, *params, limit+1)
+    return {"items": rows[:limit], "next_before": rows[limit-1]["id"] if len(rows) > limit else None}
 
 
 @router.get("/conversations")

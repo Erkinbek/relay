@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -6,7 +7,7 @@ from fastapi import HTTPException
 from telethon import errors, types
 
 import app
-from history_control import HistoryControl
+from history_control import Deferred, HistoryControl
 from media_access import MediaReferences
 from message_sync import pull_once
 from tests.tl import NOW, FakeClient, diff, msg, state
@@ -129,3 +130,70 @@ async def test_expired_reference_refreshes_once_and_keeps_size_limit(panel):
         await app.media_file("b", 2)
     assert exc.value.status_code == 413 and control.downloads == 0
     assert len(client.requests) == 1
+
+
+async def test_manual_load_precedes_backfill_and_populates_the_selected_message(panel, store):
+    clock = SimpleNamespace(now=1.0)
+    control = panel.controls["b"] = HistoryControl(clock=lambda: clock.now)
+    control.live_finished("empty", 120, False)
+    message = file_message(7)
+    message.message = "photo caption"
+    entered, finish = asyncio.Event(), asyncio.Event()
+    class Slow(Telegram):
+        async def __call__(self, request):
+            entered.set()
+            await finish.wait()
+            return await super().__call__(request)
+
+    client = panel.clients["b"] = Slow([SimpleNamespace(messages=[message])])
+    store.write("""INSERT INTO messages(bot_id,user_id,chat_id,message_id,media_type)
+                   VALUES ('b','7','7','7','MessageMediaPhoto')""")
+    control.ready = 15  # Local background pacing.
+    first = asyncio.create_task(app.load_attachment("b", 7, "7"))
+    await asyncio.wait_for(entered.wait(), 2)
+    clock.now += 20
+    with pytest.raises(Deferred):
+        await asyncio.wait_for(control.request("history", lambda: pytest.fail("history overtook the preview")), 2)
+    duplicate = asyncio.create_task(app.load_attachment("b", 7, "7"))
+    # Wait until the second HTTP handler is also waiting for the same lookup.
+    async def both_waiting():
+        while control.downloads < 2:
+            await asyncio.sleep(.001)
+    try:
+        await asyncio.wait_for(both_waiting(), 2)
+    finally:
+        finish.set()
+    one, two = await asyncio.gather(first, duplicate)
+    assert one == two and one["text"] == "photo caption" and json.loads(one["media_json"])["type"] == "photo"
+    assert await app.load_attachment("b", 7, "7") == one
+    assert store.one("SELECT media_loaded_at FROM messages")[0] is None
+    await app.media_file("b", 7, thumb=True)
+    assert store.one("SELECT media_loaded_at FROM messages")[0] is None
+    assert (await app.media_file("b", 7)).headers["x-media-source"] == "cache"
+    assert store.one("SELECT media_loaded_at FROM messages")[0] is not None
+    assert len(client.requests) == 1
+
+
+async def test_manual_load_honors_real_wait_and_checks_peer_and_missing_replies(panel, store):
+    control = panel.controls["b"] = HistoryControl(retry_in=20, clock=lambda: 1)
+    wrong = file_message(4)
+    wrong.peer_id = types.PeerUser(8)
+    client = panel.clients["b"] = Telegram([SimpleNamespace(messages=[]), SimpleNamespace(messages=[wrong]),
+                                            SimpleNamespace(messages=[types.MessageEmpty(id=4, peer_id=None)])])
+    store.write("""INSERT INTO messages(bot_id,user_id,chat_id,message_id,text,media_type,media_json)
+                   VALUES ('b','7','7','4','saved','MessageMediaPhoto','legacy')""")
+    with pytest.raises(HTTPException) as wait:
+        await app.load_attachment("b", 4, "7")
+    assert wait.value.status_code == 429 and wait.value.headers["Retry-After"] == "20"
+    assert not client.requests
+    with pytest.raises(HTTPException) as missing:
+        await app.load_attachment("b", 4, "9")
+    assert missing.value.status_code == 404 and not client.requests
+    control.flood_until = 1
+    for code in (502, 404):
+        with pytest.raises(HTTPException) as exc:
+            await app.load_attachment("b", 4, "7")
+        assert exc.value.status_code == code
+        assert store.one("SELECT media_json FROM messages")[0] == "legacy"
+    result = await app.load_attachment("b", 4, "7")
+    assert result["text"] == "saved" and json.loads(result["media_json"])["type"] == "unavailable"

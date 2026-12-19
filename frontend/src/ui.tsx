@@ -7,7 +7,9 @@ export const statusLabel: Record<Status, string> = {
 };
 
 export function dateOf(value: string) {
-  return new Date(value.includes('T') ? value : value.replace(' ', 'T') + 'Z');
+  if (value.includes('T')) return new Date(value);
+  const iso = value.replace(' ', 'T');
+  return new Date(/[+-]\d{2}:\d{2}$|Z$/.test(iso) ? iso : iso + 'Z');
 }
 
 export function timeOf(date: Date) {

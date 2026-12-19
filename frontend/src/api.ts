@@ -25,6 +25,7 @@ export type Message = {
   resolved: boolean;
   id: number; user_id: string; message_id: string; text: string | null; received_at: string;
   direction: 'in' | 'out' | null; media_type: string | null; sender: string | null; media_json: string | null;
+  media_loaded_at: string | null;
 };
 export type Profile = {
   user_id: string; username: string | null; first_name: string | null; last_name: string | null;

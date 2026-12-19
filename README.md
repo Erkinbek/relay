@@ -51,9 +51,19 @@ bu ma’lumotlar tozalanadi. Faylning o‘zi faqat panel so‘raganda yuklanadi.
 
 Shu sababli yangi faylni ochish uchun odatda `messages.getMessages` kerak bo‘lmaydi.
 Havola eskirsa yoki topilmasa, bir vaqtda so‘ralgan xabarlar birlashtiriladi. Telegram
-kutishni talab qilsa, kutish tugagach panelga birinchi navbat beriladi. Panel
-`Retry-After` 120 soniyagacha bo‘lsa, uch martagacha avtomatik qayta urinadi.
+kutishni talab qilsa, kutish tugagach panelga birinchi navbat beriladi. Suhbat yoki media
+bo‘limi ochiq turganda tanlangan fayl uchun panel `Retry-After` vaqtini kutib, qayta urinadi.
 Fayl yuklanayotganda shu botning fon vazifalari keyingi so‘rovni kutib turadi.
+
+“Media fayllar” bo‘limi arxivdagi biriktirmalarni barcha botlardan yig‘adi. “Xabarni chatda
+ochish” havolasi aniq xabar va yonidagi yozishmalarni ochadi. “Faqat Relay yuklaganlar”
+filtri ushbu versiyadan boshlab Relay to‘liq yuklagan fayllarni ko‘rsatadi. Fayl mazmuni
+Telegram’dan olinadi, bazada birinchi muvaffaqiyatli yuklash vaqti saqlanadi.
+
+Bosh sahifadagi “Statistikani yangilash” tugmasi butun arxiv bo‘yicha hisoblaydi. Keyingi
+hisobgacha barcha operatorlar bazada saqlangan bitta hisobotni ko‘radi. Unda botlar,
+foydalanuvchilar, xabarlar, fayllar va har bir jadval bo‘yicha qatorlar soni beriladi.
+PostgreSQL uchun jadval, indeks va butun bazaning hajmi baytgacha ko‘rsatiladi.
 
 ### Moslashuvchan tiklash
 

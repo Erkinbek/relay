@@ -12,6 +12,7 @@ class MediaReferences:
         self.live, self.previews = OrderedDict(), OrderedDict()
         self.pending = {}
         self.batch = None
+        self.in_flight = {}
 
     def discard(self, message_id):
         self.live.pop(message_id, None)
@@ -29,7 +30,7 @@ class MediaReferences:
         if not (photo or document) or media.ttl_seconds or message.ttl_period:
             return
         cache = self.live if live else self.previews
-        cache[message.id] = (self.clock() + self.ttl, media)
+        cache[message.id] = (self.clock() + self.ttl, media, str(message.peer_id.user_id))
         if len(cache) > self.capacity:
             cache.popitem(last=False)
 
@@ -48,24 +49,29 @@ class MediaReferences:
             elif isinstance(update, types.UpdateEditMessage):
                 self.remember(update.message, live=True)
 
-    def get(self, message_id):
+    def get(self, message_id, user_id=None):
         for cache in (self.live, self.previews):
             entry = cache.get(message_id)
             if entry:
-                expires, media = entry
+                expires, media, owner = entry
                 if expires > self.clock():
-                    return media
-                del cache[message_id]
+                    if user_id is None or user_id == owner:
+                        return media
+                else:
+                    del cache[message_id]
         return None
 
-    async def lookup(self, message_id, fetch):
+    async def lookup_message(self, message_id, fetch):
         # A whole conversation can mount at once. Combine simultaneous misses,
         # including duplicate IDs, without waiting here for a file download.
-        if self.batch is None or len(self.pending) >= 100:
-            self.pending = {}
-            self.batch = asyncio.create_task(self._lookup_batch(self.pending, fetch))
-        self.pending[message_id] = None
-        result = await asyncio.shield(self.batch)
+        task = self.in_flight.get(message_id)
+        if task is None:
+            if self.batch is None or len(self.pending) >= 100:
+                self.pending = {}
+                self.batch = asyncio.create_task(self._lookup_batch(self.pending, fetch))
+            self.pending[message_id] = None
+            task = self.in_flight[message_id] = self.batch
+        result = await asyncio.shield(task)
         return result.get(message_id)
 
     async def _lookup_batch(self, pending, fetch):
@@ -73,10 +79,13 @@ class MediaReferences:
         if pending is self.pending:
             self.batch = None
             self.pending = {}
-        result = await fetch(list(pending))
-        found = {}
-        for message in result.messages:
-            if isinstance(message, types.Message) and message.id in pending:
-                self.remember(message, live=False)
-                found[message.id] = message.media
-        return found
+        try:
+            result = await fetch(list(pending))
+            found = {}
+            for message in result.messages:
+                if isinstance(message, (types.Message, types.MessageService, types.MessageEmpty)) and message.id in pending:
+                    found[message.id] = message
+            return found
+        finally:
+            for message_id in pending:
+                self.in_flight.pop(message_id, None)

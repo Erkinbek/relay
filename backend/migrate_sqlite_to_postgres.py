@@ -37,7 +37,7 @@ BATCH_SIZE = 500
 IDENTITY_TABLES = ("gaps", "messages", "updates", "campaigns", "outbox", "bot_events")
 TIMESTAMP_COLUMNS = {
     "created_at", "updated_at", "received_at", "started_at", "collected_at", "blocked_at",
-    "sent_at", "resolved_at", "at",
+    "sent_at", "resolved_at", "at", "media_loaded_at",
 }
 
 

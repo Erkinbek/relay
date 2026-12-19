@@ -36,6 +36,8 @@ class Panel(unittest.TestCase):
         self.addCleanup(self.page.close)
         self.errors, self.sends, self.campaigns, self.resolves = [], [], [], []
         self.media, self.downloads = {}, []
+        self.details, self.report, self.refreshes = [], None, 0
+        self.report_reads, self.library_queries = 0, []
         self.old_page, self.event_calls = None, 0
         self.page.on("pageerror", lambda exc: self.errors.append(str(exc)))
         self.page.route("**/*", self.respond)
@@ -74,6 +76,27 @@ class Panel(unittest.TestCase):
             data = {"unanswered": 201}
         elif path == "/settings":
             data = {"telegram": {"source": "env"}}
+        elif path == "/statistics":
+            self.report_reads += 1
+            data = {"snapshot": self.report}
+        elif path == "/statistics/refresh":
+            self.assertEqual(req.method, "POST")
+            self.refreshes += 1
+            stats = {"users": 2, "messages": self.refreshes * 100, "incoming": 70, "outgoing": 25,
+                     "files": 4, "loaded_files": 2, "pending_details": 1}
+            self.report = {"measured_at": NOW.isoformat(), "engine": "PostgreSQL", "schema": "public", "database_bytes": 2000000000,
+                           "tables_bytes": 2345678, "tables": [{"name": "messages", "rows": stats["messages"], "data_bytes": 2000000,
+                                                                "index_bytes": 345678, "total_bytes": 2345678}],
+                           "totals": {**stats, "bots": 1, "contacts": 2, "running": 1, "updates": 11, "gaps": 0},
+                           "bots": [{**BOT, **stats}]}
+            data = {"snapshot": self.report}
+        elif path == "/media":
+            self.library_queries.append(query)
+            items = [{"id": 13, "bot_id": "b", "bot_name": BOT["name"], "user_id": "1", "first_name": "Person 1",
+                      "message_id": "13", "direction": "in", "media_type": "MessageMediaDocument",
+                      "media_json": '{"type":"document","file_name":"old.pdf","mime":"application/pdf"}',
+                      "received_at": NOW.isoformat(), "text": "old attachment", "media_loaded_at": None}]
+            data = {"items": [] if query.get("loaded") else items, "next_before": None}
         elif path == "/overview":
             hours = int(query["hours"][0])
             size = {1: 12, 24: 24, 168: 7}[hours]
@@ -102,20 +125,34 @@ class Panel(unittest.TestCase):
                 return
             if user == "2":
                 return route.fulfill(status=500, json={"detail": "history unavailable"})
+            ids = range(16, 9, -1) if "around" in query else range(100, 40, -1)
             data = [{"id": i, "message_id": str(i), "user_id": user, "direction": "in", "text": f"Thread {user} row {i}",
-                     "received_at": NOW.isoformat()} for i in range(100, 40, -1)]
+                     "received_at": NOW.isoformat()} for i in ids]
             for message in data:
                 if message["id"] in self.media:
-                    message["media_json"] = json.dumps({"type": self.media[message["id"]]})
+                    if self.media[message["id"]] == "pending":
+                        message.update(text="", media_json=None, media_type="MessageMediaPhoto")
+                    else:
+                        message["media_json"] = json.dumps({"type": self.media[message["id"]]})
+        elif path.endswith("/load") and path.startswith("/bots/b/messages/"):
+            mid = int(path.split("/")[-2])
+            self.assertEqual(req.method, "POST")
+            self.assertEqual(query["userId"], ["1"])
+            self.details.append(mid)
+            if self.details.count(mid) == 1:
+                return route.fulfill(status=429, headers={"Retry-After": "180"}, json={"detail": "wait"})
+            data = {"text": "restored caption", "media_json": '{"type":"photo"}'}
         elif path.startswith("/bots/b/media/"):
             self.assertEqual(req.headers.get("authorization"), "Bearer test")
             mid = int(path.split("/")[-1])
             self.downloads.append(mid)
+            if mid == 13:
+                return route.fulfill(content_type="application/pdf", body=b"%PDF-1.4")
             if self.downloads.count(mid) == 1:
                 if self.media[mid] == "voice":
                     return route.fulfill(status=502, json={"detail": "temporary error"})
                 return route.fulfill(status=429, headers={"Retry-After": "10"}, json={"detail": "wait"})
-            if self.media[mid] == "photo":
+            if self.media[mid] in ("photo", "pending"):
                 image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
                 return route.fulfill(content_type="image/png", body=image)
             return route.fulfill(content_type="audio/ogg" if self.media[mid] == "voice" else "video/mp4", body=b"test")
@@ -221,6 +258,9 @@ class Panel(unittest.TestCase):
         self.media = {100: "photo", 99: "voice", 98: "video"}
         self.nav("Suhbatlar")
         p.locator(".thread").first.click()
+        expect(p.get_by_role("button", name="Rasmni yuklash")).to_be_visible()
+        self.assertEqual(self.downloads, [])
+        p.get_by_role("button", name="Rasmni yuklash").click()
         expect(p.locator(".media-missing")).to_contain_text("qayta uriniladi")
         self.assertEqual(self.downloads, [100])
         p.get_by_role("button", name="Videoni ochish").click()
@@ -241,11 +281,75 @@ class Panel(unittest.TestCase):
         self.media = {100: "photo"}
         self.nav("Suhbatlar")
         self.page.locator(".thread").first.click()
+        self.page.get_by_role("button", name="Rasmni yuklash").click()
         expect(self.page.locator(".media-missing")).to_contain_text("qayta uriniladi")
         self.page.locator(".thread").nth(1).click()
         expect(self.page.locator(".history")).to_contain_text("history unavailable")
         self.page.clock.fast_forward(12000)
         self.assertEqual(self.downloads, [100])
+
+    def test_selecting_old_attachment_loads_details_and_file_with_one_click(self):
+        self.media = {100: "pending", 99: "photo"}
+        self.nav("Suhbatlar")
+        p = self.page
+        p.locator(".thread").first.click()
+        p.get_by_role("button", name="Xabar va mediani yuklash").click()
+        expect(p.locator(".media-card")).to_contain_text("qayta uriniladi")
+        self.assertEqual(self.downloads, [])
+        p.clock.fast_forward(179000)
+        self.assertEqual(self.details, [100])
+        p.clock.fast_forward(1500)
+        expect(p.get_by_text("restored caption")).to_be_visible()
+        expect(p.locator(".media-missing").filter(has_text="qayta uriniladi")).to_be_visible()
+        p.clock.fast_forward(11000)
+        expect(p.locator("img.media-img")).to_have_js_property("naturalWidth", 1)
+        self.assertEqual(self.details, [100, 100])
+        self.assertEqual(self.downloads, [100, 100])
+
+    def test_manual_snapshot_stays_fixed_on_poll_navigation_and_reload(self):
+        p = self.page
+        stats = p.locator(".archive-statistics")
+        expect(stats).to_contain_text("Birinchi hisobot")
+        self.assertEqual(self.refreshes, 0)
+        stats.get_by_role("button", name="Statistikani yangilash").click()
+        expect(stats.locator(".storage-table")).to_contain_text("messages")
+        expect(stats.locator(".storage-table tbody td").last).to_contain_text("bayt")
+        p.clock.fast_forward(61000)
+        self.assertEqual((self.report_reads, self.refreshes), (1, 1))
+        p.get_by_role("button", name="1 soat").click()
+        self.nav("Media fayllar")
+        self.nav("Umumiy ko‘rinish")
+        expect(stats.locator("tbody").first).to_contain_text("100")
+        p.reload()
+        expect(stats.locator("tbody").first).to_contain_text("100")
+        self.assertEqual(self.refreshes, 1)
+        stats.get_by_role("button", name="Statistikani yangilash").click()
+        expect(stats.locator("tbody").first).to_contain_text("200")
+
+    def test_library_file_and_permalink_reach_the_exact_old_message(self):
+        p = self.page
+        self.nav("Media fayllar")
+        p.get_by_label("Media fayllar boti").select_option("b")
+        p.get_by_label("Fayl turi").select_option("document")
+        p.get_by_label("Faqat Relay yuklaganlar").check()
+        expect(p.get_by_text("Bu tanlovda fayl topilmadi.")).to_be_visible()
+        self.assertEqual(self.library_queries[-1], {"bot": ["b"], "kind": ["document"], "loaded": ["true"]})
+        p.get_by_label("Faqat Relay yuklaganlar").uncheck()
+        p.get_by_role("button", name="Faylni yuklash").click()
+        expect(p.get_by_role("link", name="PDFni ochish")).to_be_visible()
+        link = p.get_by_role("link", name="Xabarni chatda ochish")
+        self.assertEqual(link.get_attribute("href"), "#/inbox/b/1/13")
+        link.click()
+        expect(p.locator(".msg[aria-current=location]")).to_contain_text("Thread 1 row 13")
+        expect(p.get_by_text("Hal qilindi", exact=True)).to_have_count(0)
+        p.reload()
+        expect(p.locator(".msg[aria-current=location]")).to_contain_text("Thread 1 row 13")
+        p.go_back()
+        expect(p.get_by_role("heading", name="Media fayllar")).to_be_visible()
+        p.get_by_role("link", name="Xabarni chatda ochish").click()
+        p.get_by_role("button", name="Jonli rejimga qaytish").click()
+        expect(p.get_by_text("Thread 1 row 100")).to_be_visible()
+        expect(p.locator(".msg[aria-current=location]")).to_have_count(0)
 
     def test_thread_switch_and_interrupted_send(self):
         self.nav("Suhbatlar")

@@ -2,7 +2,9 @@ import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowLeft, Check, MessageCircle, RotateCcw, Search, Send } from 'lucide-react';
 import { createRequestId, request, usePolling, type BotRow, type Conversation, type ConversationPage, type Message, type Profile } from './api';
 import { Avatar, dateOf, dayLabel, fullDate, n, Pager, personName, shortWhen, SkeletonRows, timeOf, toast } from './ui';
-import { MediaView, mediaLabel, parseMedia, serviceLabel } from './Media';
+import { MessageAttachment, mediaLabel, parseMedia, serviceLabel } from './Media';
+import type { Thread } from './navigation';
+export type { Thread } from './navigation';
 import { NoteEditor, TagEditor } from './ProfileTools';
 import { pageParams } from './pages';
 import { useHistoryFeed } from './useHistoryFeed';
@@ -13,8 +15,6 @@ export function previewOf(text: string | null, mediaJson: string | null) {
   if (text && !text.startsWith('MessageMedia') && text !== 'service') return text;
   return mediaLabel(parseMedia(mediaJson), text);
 }
-
-export type Thread = { bot: string; user: string };
 
 /** Telegram bitta xabarga ruxsat beradigan belgilar soni. */
 const LIMIT = 4096;
@@ -94,7 +94,7 @@ export function Inbox({ apiKey, bots, thread, setThread, changed }: Props) {
       {list.data && <Pager size={PAGE} offset={offset} total={list.data.total} onChange={setOffset}/>}
     </section>
 
-    {thread ? <Chat key={thread.bot + '/' + thread.user} apiKey={apiKey} bots={bots} thread={thread}
+    {thread ? <Chat key={[thread.bot, thread.user, thread.message].join('/')} apiKey={apiKey} bots={bots} thread={thread}
       setThread={setThread} convo={convo} changed={() => { list.reload(); changed?.(); }}/> : <>
       <section className="chat" aria-label="Suhbat"><div className="chat-empty"><MessageCircle size={28}/><h2>Suhbatni tanlang</h2>
         <p>{unanswered > 0
@@ -114,6 +114,7 @@ function Chat({ apiKey, bots, thread, setThread, convo, changed }: ChatProps) {
   const [sendError, setSendError] = useState('');
   const pending = useRef<{ text: string; request_id: string } | null>(null);
   const history = useRef<HTMLDivElement>(null);
+  const selectedMessage = useRef<HTMLDivElement>(null);
   const replyField = useRef<HTMLTextAreaElement>(null);
 
   // Javob maydoni matn bilan birga o'sadi, lekin cheklangan balandlikkacha.
@@ -124,15 +125,23 @@ function Chat({ apiKey, bots, thread, setThread, convo, changed }: ChatProps) {
     field.style.height = Math.min(field.scrollHeight, 160) + 'px';
   }, [draft]);
 
-  const messages = useHistoryFeed<Message>(apiKey, '/bots/' + thread.bot + '/messages?userId=' +
-    encodeURIComponent(thread.user), 60, 3000, last => new URLSearchParams({ before: last.message_id }));
+  const query = new URLSearchParams({ userId: thread.user, ...(thread.message ? { around: thread.message } : {}) });
+  const messages = useHistoryFeed<Message>(apiKey, '/bots/' + encodeURIComponent(thread.bot) + '/messages?' + query,
+    60, thread.message ? null : 3000, last => new URLSearchParams({ before: last.message_id }));
   const profile = usePolling(signal => request<Profile>(apiKey, '/users/' + encodeURIComponent(thread.user), { signal }),
     [apiKey, thread.bot, thread.user], 15000);
   const latest = messages.rows[0];
   const ordered = [...messages.rows].reverse();
   useEffect(() => {
-    if (!messages.browsing) history.current?.scrollTo(0, history.current.scrollHeight);
-  }, [latest?.id, messages.browsing]);
+    if (!thread.message && !messages.browsing) history.current?.scrollTo(0, history.current.scrollHeight);
+  }, [latest?.id, messages.browsing, thread.message]);
+  useEffect(() => {
+    if (thread.message && messages.loaded) selectedMessage.current?.scrollIntoView({ block: 'center' });
+  }, [thread.message, messages.loaded]);
+  function showLatest() {
+    if (thread.message) setThread({ bot: thread.bot, user: thread.user });
+    else messages.latest();
+  }
 
   const botRow = bots.find(item => item.id === thread.bot);
   const online = botRow?.status === 'running';
@@ -162,7 +171,7 @@ function Chat({ apiKey, bots, thread, setThread, convo, changed }: ChatProps) {
       setDraft('');
       setNotice(r.queued ? 'Telegram cheklovi sababli navbatga qo‘yildi — limit ochilishi bilan yuboriladi.' : '');
       if (!r.queued) toast('Xabar yuborildi');
-      messages.latest();
+      showLatest();
       changed();
     } catch (cause) {
       // A gateway can return 502 after Relay accepted a reply. Only a confirmed
@@ -180,7 +189,7 @@ function Chat({ apiKey, bots, thread, setThread, convo, changed }: ChatProps) {
         <button className="icon back" aria-label="Ro‘yxatga qaytish" onClick={() => setThread(null)}><ArrowLeft size={18}/></button>
         <Avatar id={thread.user} name={name}/>
         <div><strong>{name}</strong><small>{profile.data?.username ? '@' + profile.data.username + ' · ' : ''}{botRow?.name ?? ''} orqali</small></div>
-        {latest?.direction === 'in' && (latest.resolved
+        {!thread.message && latest?.direction === 'in' && (latest.resolved
           ? <button className="quiet small push" onClick={() => void resolve(false)}><RotateCcw size={13}/> Qayta ochish</button>
           : <button className="quiet small push" onClick={() => void resolve(true)}><Check size={14}/> Hal qilindi</button>)}
       </header>
@@ -202,11 +211,12 @@ function Chat({ apiKey, bots, thread, setThread, convo, changed }: ChatProps) {
           }
           return <Fragment key={message.id}>
             {firstOfDay && <span className="day">{dayLabel(date)}</span>}
-            <div className={'msg ' + (message.direction === 'out' ? 'out ' + (message.sender === 'admin' ? 'admin' : 'bot') : 'in')}>
+            <div ref={message.message_id === thread.message ? selectedMessage : undefined}
+              aria-current={message.message_id === thread.message ? 'location' : undefined}
+              className={'msg ' + (message.direction === 'out' ? 'out ' + (message.sender === 'admin' ? 'admin' : 'bot') : 'in')}>
               {label && <small>{label}</small>}
               <div className={'bubble' + (media ? ' has-media' : '')}>
-                {media ? <MediaView apiKey={apiKey} bot={thread.bot} messageId={message.message_id} media={media}/>
-                  : message.media_type && <p className="pending-media">{mediaLabel(null, message.media_type)} · tafsilotlar yuklanmoqda</p>}
+                {(media || message.media_type) && <MessageAttachment apiKey={apiKey} bot={thread.bot} message={message}/>}
                 {message.text ? <p>{message.text}</p> : !message.media_type && <p className="muted">(bo‘sh xabar)</p>}
                 <time className="num">{timeOf(date)}</time></div>
             </div>
@@ -214,7 +224,7 @@ function Chat({ apiKey, bots, thread, setThread, convo, changed }: ChatProps) {
         })}
         {messages.loaded && !ordered.length && <p className="muted center">Bu suhbatda hali xabar yo‘q.</p>}
       </div>
-      {messages.browsing && <button className="quiet older" onClick={messages.latest}>Jonli rejimga qaytish</button>}
+      {(thread.message || messages.browsing) && <button className="quiet older" onClick={showLatest}>Jonli rejimga qaytish</button>}
       <form className="compose" onSubmit={send}>
         <label htmlFor="reply" className="sr-only">Javob matni</label>
         <textarea id="reply" ref={replyField} rows={1} disabled={!canSend || sending} maxLength={LIMIT} value={draft}

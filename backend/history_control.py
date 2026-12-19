@@ -84,6 +84,8 @@ class HistoryControl:
         # Serialize only messages.getMessages for this bot. Release the lock
         # before sleeping, downloading a file or writing to PostgreSQL.
         preview = source == "preview"
+        if not preview and self.protecting_live():
+            raise Deferred(0.5)
         async with self.lock:
             if not preview and self.protecting_live():
                 raise Deferred(0.5)

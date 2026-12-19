@@ -51,6 +51,32 @@ def pg_store(pg_url):
         yield store
 
 
+def test_manual_archive_stats_and_file_filters_on_postgres(pg_url, monkeypatch):
+    import app
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    monkeypatch.setenv("ENCRYPTION_KEY", "00" * 32)
+    with TestClient(app.app) as client:
+        archive = app.app.state.store
+        archive.write("""INSERT INTO bots(id,name,token_enc,telegram_id) VALUES ('a','Bot','x','1'),('b','Empty','x','2')""")
+        archive.write("INSERT INTO users(bot_id,user_id) VALUES ('a','42'),('b','42')")
+        archive.write("""INSERT INTO messages(bot_id,user_id,chat_id,message_id,media_type,media_json)
+                         VALUES ('a','42','42','4','MessageMediaDocument','{"type":"audio"}'),
+                                ('a','42','42','5','MessageMediaDocument','legacy data')""")
+        report = client.post("/api/statistics/refresh", headers=AUTH).json()["snapshot"]
+        assert report["engine"] == "PostgreSQL" and report["totals"]["users"] == 1
+        assert report["totals"]["messages"] == 2 and report["totals"]["contacts"] == 2
+        sizes = {r["name"]: r for r in report["tables"]}
+        assert set(sizes) == set(TABLES)
+        assert sizes["users"]["rows"] == sizes["messages"]["rows"] == 2 and sizes["notes"]["rows"] == 0
+        assert report["database_bytes"] >= report["tables_bytes"] == sum(r["total_bytes"] for r in sizes.values())
+        assert sizes["messages"]["total_bytes"] == archive.one("SELECT pg_total_relation_size('messages')")[0]
+        assert all(r["total_bytes"] == r["data_bytes"] + r["index_bytes"] for r in sizes.values())
+        assert [r["message_id"] for r in client.get("/api/media?kind=audio", headers=AUTH).json()["items"]] == ["4"]
+    with TestClient(app.app) as reopened:
+        assert reopened.get("/api/statistics", headers=AUTH).json()["snapshot"] == report
+
+
 async def test_reconnect_and_replay_from_persisted_cursor(pg_store, pg_url):
     store = pg_store
     writer = Writer(store.open_writer())
