@@ -70,6 +70,13 @@ async def test_client_is_pull_only(store):
     assert made["instance"].handlers == []
 
 
+import asyncio  # noqa: E402
+
+from telethon import errors  # noqa: E402
+
+import listeners as listeners_module  # noqa: E402
+
+
 def make(store, outcomes, sleep):
     """Listeners whose connection attempts return the given outcomes in turn."""
     ls = Listeners(store, 1, "h", bytes(32), sleep=sleep)
@@ -191,150 +198,3 @@ async def test_a_failing_connection_comes_back(store):
     ls.start(store.one("SELECT * FROM bots WHERE id='b'"))
     await asyncio.wait_for(ls.tasks["b"], 2)
     assert len(attempts) == 2 and waits == [listeners_module.RETRY_DELAYS[0]]
-
-
-@pytest.mark.parametrize("failure", ["exception", "return", "cancel"])
-async def test_worker_exit_restarts_without_parallel_outboxes(store, monkeypatch, failure):
-    class Client:
-        def __init__(self, *args, **kwargs):
-            self.disconnected = asyncio.get_running_loop().create_future()
-
-        async def start(self, **kwargs):
-            pass
-
-        async def get_me(self):
-            return SimpleNamespace(bot=True, id=1)
-
-        async def disconnect(self):
-            if not self.disconnected.done():
-                self.disconnected.set_result(None)
-
-    started_again = asyncio.Event()
-    active, attempts, waits = [], [], []
-
-    async def idle(*args, **kwargs):
-        await asyncio.Event().wait()
-
-    async def outbox(client, *args):
-        active.append(client)
-        attempts.append(len(active))
-        try:
-            if len(attempts) == 1:
-                if failure == "exception":
-                    raise RuntimeError("not shown to the admin")
-                if failure == "cancel":
-                    raise asyncio.CancelledError
-                return
-            started_again.set()
-            await idle()
-        finally:
-            active.remove(client)
-
-    async def sleep(delay):
-        waits.append((delay, store.one("SELECT status FROM bots")["status"], len(active)))
-
-    for name in ("reconcile", "restore", "backfill_media"):
-        monkeypatch.setattr(listeners_module, name, idle)
-    monkeypatch.setattr(listeners_module, "run_outbox", outbox)
-    ls = Listeners(store, 1, "h", bytes(32), client_factory=Client, sleep=sleep)
-    store.write("INSERT INTO bots (id, name, token_enc) VALUES ('b','n',?)", ls.seal("1:x"))
-    ls.start(store.one("SELECT * FROM bots WHERE id='b'"))
-    try:
-        await asyncio.wait_for(started_again.wait(), 2)
-        assert waits == [(5, "error", 0)]
-        assert attempts == [1, 1]
-        assert store.one("SELECT status FROM bots")["status"] == "running"
-        detail = store.one("SELECT detail FROM bot_events WHERE kind='worker_error'")["detail"]
-        assert "outbox" in detail and "not shown" not in detail
-    finally:
-        await ls.stop("b")
-    assert not active and not ls.tasks and not ls.clients
-    assert store.one("SELECT status FROM bots")["status"] == "stopped"
-
-
-async def test_supervisor_retries_even_when_database_status_writes_fail(store, monkeypatch):
-    waits = []
-    original_one, original_write = store.one, store.write
-
-    def unavailable(*args):
-        raise ConnectionError("database offline")
-
-    async def sleep(seconds):
-        waits.append(seconds)
-        monkeypatch.setattr(store, "one", original_one)
-        monkeypatch.setattr(store, "write", original_write)
-
-    ls = make(store, ["fatal"], sleep)
-    ls.start(store.one("SELECT * FROM bots WHERE id='b'"))
-    monkeypatch.setattr(store, "one", unavailable)
-    monkeypatch.setattr(store, "write", unavailable)
-    await asyncio.wait_for(ls.tasks["b"], 2)
-    assert waits == [5]
-    assert store.one("SELECT last_error FROM bots")["last_error"] == "xato"
-
-async def test_each_bot_owns_and_drains_two_independent_queues(store, monkeypatch):
-    from threading import Event
-
-    class Client:
-        def __init__(self, *args, **kwargs):
-            self.disconnected = asyncio.get_running_loop().create_future()
-
-        async def start(self, bot_token):
-            self.id = int(bot_token.split(":")[0])
-
-        async def get_me(self):
-            return SimpleNamespace(bot=True, id=self.id)
-
-        async def disconnect(self):
-            pass
-
-    queues = {}
-    ready = asyncio.Event()
-
-    def capture(kind, bot_position, writer_position):
-        async def worker(*args, **kwargs):
-            queues[args[bot_position], kind] = args[writer_position]
-            if len(queues) == 8:
-                ready.set()
-            await asyncio.Event().wait()
-        return worker
-
-    for kind in ("reconcile", "backfill_media", "run_outbox"):
-        monkeypatch.setattr(listeners_module, kind, capture(kind, 3, 2))
-    monkeypatch.setattr(listeners_module, "restore", capture("restore", 2, 3))
-    ls = Listeners(store, 1, "h", bytes(32), client_factory=Client)
-    release, entered = Event(), Event()
-
-    def slow(conn):
-        entered.set()
-        assert release.wait(5)
-        conn.execute("INSERT INTO notes(user_id, text) VALUES ('7', 'committed')")
-
-    try:
-        for bot in ("1", "2"):
-            store.write("INSERT INTO bots(id, name, token_enc) VALUES (?, 'bot', ?)", bot, ls.seal(bot + ":test"))
-            ls.start(store.one("SELECT * FROM bots WHERE id=?", bot))
-        await asyncio.wait_for(ready.wait(), 3)
-        assert len(set(queues.values())) == 4
-        for bot in ("1", "2"):
-            assert queues[bot, "reconcile"] is queues[bot, "run_outbox"]
-            assert queues[bot, "restore"] is queues[bot, "backfill_media"]
-            assert queues[bot, "restore"].executor is not queues[bot, "reconcile"].executor
-        old = queues["1", "restore"]
-        pending = old.submit(slow)
-        assert await asyncio.to_thread(entered.wait, 2)
-        stopping = asyncio.create_task(ls.stop("1"))
-        await asyncio.wait_for(queues["2", "reconcile"].submit(lambda c: c.execute("SELECT 1")), 2)
-        assert not stopping.done()
-        release.set()
-        await asyncio.wait_for(stopping, 2)
-        await pending
-        assert store.one("SELECT text FROM notes")[0] == "committed"
-        assert old.closed and old.task.done()
-        with pytest.raises(RuntimeError, match="closed"):
-            old.submit(slow)
-        assert not queues["2", "restore"].closed
-    finally:
-        release.set()
-        await ls.close()
-    assert all(q.closed and q.task.done() for q in queues.values())

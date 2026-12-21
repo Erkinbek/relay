@@ -9,7 +9,6 @@ type Props = { apiKey: string; bot: BotRow; changed(): void };
 
 const logLabel: Record<string, string> = {
   connected: 'Ulandi', disconnected: 'Aloqa uzildi', error: 'Ulanish xatosi', flood_wait: 'FloodWait', retry: 'Qayta ulanish',
-  worker_error: 'Fon vazifasi to‘xtadi',
 };
 
 export function BotPage({ apiKey, bot, changed }: Props) {

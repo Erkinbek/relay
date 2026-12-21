@@ -26,17 +26,8 @@ class IdentityMismatch(Exception):
     """The token logged in as a different bot than the one it is stored for."""
 
 
-class RelayClient(TelegramClient):
-    @TelegramClient.flood_sleep_threshold.getter
-    def flood_sleep_threshold(self):
-        # Telethon 1.x checks the client property again when an RPC fails.
-        # Surface short waits to the restore task without changing the shared
-        # session's behavior for concurrent sync, media or outgoing requests.
-        return 0 if history_rpc.get() is self else super().flood_sleep_threshold
-
-
 class Listeners:
-    def __init__(self, store, api_id, api_hash, key, client_factory=RelayClient, sleep=asyncio.sleep):
+    def __init__(self, store, api_id, api_hash, key, client_factory=TelegramClient, writer=None, sleep=asyncio.sleep):
         self.store = store
         self.api_id = api_id
         self.api_hash = api_hash
@@ -81,32 +72,20 @@ class Listeners:
         failures = 0
         try:
             while True:
-                try:
-                    row = await asyncio.to_thread(self.store.one, "SELECT * FROM bots WHERE id=?", bot_id)
-                    if row is None:
-                        return
-                    if row["status"] != "starting":
-                        self.store.status(bot_id, "starting")
-                    outcome = await self.listen(row)
-                except Exception as exc:
-                    # A database outage can also break the status writes in
-                    # listen(). Keep supervising until the store is available.
-                    log.warning("Could not supervise bot %s (%s)", bot_id, type(exc).__name__)
-                    outcome = "failed"
+                row = self.store.one("SELECT * FROM bots WHERE id=?", bot_id)
+                if row is None:
+                    return
+                outcome = await self.listen(row)
                 if outcome == "fatal":
                     return
                 # A connection that worked starts the wait over; repeated failures wait longer.
                 failures = 0 if outcome == "disconnected" else failures + 1
                 delay = RETRY_DELAYS[min(max(failures - 1, 0), len(RETRY_DELAYS) - 1)]
-                try:
-                    await asyncio.to_thread(self.store.write, """
-                        UPDATE bots SET status='error', last_error=COALESCE(last_error, 'Botga ulanishda xato') || ?
-                        WHERE id=? AND status<>'stopped'
-                    """, f" · {delay} soniyadan keyin qayta ulaniladi", bot_id)
-                    self.event(bot_id, "retry", f"{delay} s dan keyin")
-                except Exception as exc:
-                    log.warning("Could not record retry for %s (%s)", bot_id, type(exc).__name__)
+                self.store.write("UPDATE bots SET last_error = COALESCE(last_error, '') || ? WHERE id=?",
+                                 f" · {delay} soniyadan keyin qayta ulaniladi", bot_id)
+                self.event(bot_id, "retry", f"{delay} s dan keyin")
                 await self.wait_to_retry(bot_id, delay)
+                self.store.status(bot_id, "starting")
         finally:
             if self.tasks.get(bot_id) is asyncio.current_task():
                 self.tasks.pop(bot_id, None)
