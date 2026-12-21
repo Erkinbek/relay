@@ -5,10 +5,13 @@ import os
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
-from history_restore import restore
+from file_archive import FileArchive
+from history_control import HistoryControl
+from history_restore import history_rpc, restore, status as history_status
 from media_backfill import backfill_media
-from message_sync import reconcile
+from message_sync import CURRENT_DELAY, reconcile
 from outbox import run_outbox
+from writer import WriterPool
 
 log = logging.getLogger(__name__)
 SESSION_PREFIX = "telethon:"
@@ -31,8 +34,13 @@ class Listeners:
         self.cipher = AESGCM(key)
         self.tasks = {}
         self.clients = {}
+        self.adaptive_ids = {key.strip() for key in os.getenv("HISTORY_ADAPTIVE_BOT_IDS", "").split(",")
+                             if key.strip()}
+        self.controls = {}
+        self.file_archive = FileArchive()
         self.client_factory = client_factory
-        self.writer = writer
+        self.live_writes = WriterPool(store, "live")
+        self.background_writes = WriterPool(store, "history", max_batch=1)
         self.wakeups = {}
         self.retry_now = {}  # bot_id -> Event that cuts a reconnect wait short
         self.sleep = sleep
@@ -98,6 +106,7 @@ class Listeners:
         bot_id = row["id"]
         client = None
         workers = []
+        writers = []
         try:
             saved = row["session"]
             session_text = self.unseal(saved.removeprefix(SESSION_PREFIX)) if saved.startswith(SESSION_PREFIX) else ""
@@ -117,15 +126,42 @@ class Listeners:
                 "UPDATE bots SET telegram_id=?, session=? WHERE id=?",
                 str(me.id), SESSION_PREFIX + self.seal(session.save()), bot_id,
             )
+            live = self.live_writes.open(bot_id)
+            writers.append(live)
+            background = self.background_writes.open(bot_id)
+            writers.append(background)
+            job = await asyncio.to_thread(history_status, self.store, bot_id)
+            control = HistoryControl(job["retry_in"] if job else 0, adaptive=bot_id in self.adaptive_ids)
+            self.controls[bot_id] = control
             self.clients[bot_id] = client
             self.store.status(bot_id, "running")
-            workers = [asyncio.create_task(reconcile(client, self.store, self.writer, bot_id)),
-                       asyncio.create_task(restore(client, self.store, bot_id, self.writer)),
-                       asyncio.create_task(backfill_media(client, self.store, self.writer, bot_id)),
-                       asyncio.create_task(run_outbox(client, self.store, self.writer, bot_id,
-                                                      self.wakeups.setdefault(bot_id, asyncio.Event())))]
+            wakeup = self.wakeups.setdefault(bot_id, asyncio.Event())
+            workers = [
+                asyncio.create_task(reconcile(client, self.store, live, bot_id, control=control), name="sync"),
+                asyncio.create_task(restore(client, self.store, bot_id, background, control=control), name="history"),
+                asyncio.create_task(backfill_media(client, self.store, background, bot_id, control=control), name="media"),
+                asyncio.create_task(run_outbox(client, self.store, live, bot_id, wakeup), name="outbox"),
+            ]
+            for recent in (True, False):
+                workers.append(asyncio.create_task(
+                    self.file_archive.run(client, self.store, bot_id, control, recent),
+                    name="incoming-files" if recent else "historical-files"))
             self.event(bot_id, "connected", "pull-only: receive_updates o‘chiq, faqat getDifference")
-            await client.disconnected
+            disconnected = asyncio.ensure_future(client.disconnected)
+            workers.append(disconnected)
+            done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+            if disconnected not in done:
+                worker = next(iter(done))
+                reason = "cancelled" if worker.cancelled() else "exited"
+                if not worker.cancelled() and worker.exception() is not None:
+                    reason = type(worker.exception()).__name__
+                detail = f"{worker.get_name()} vazifasi to‘xtadi ({reason})"
+                log.warning("Bot %s: %s", bot_id, detail)
+                self.store.status(bot_id, "error", detail)
+                self.event(bot_id, "worker_error", detail)
+                return "failed"
+            if not disconnected.cancelled():
+                disconnected.result()
             self.store.status(bot_id, "error", "Telegram bilan aloqa uzildi")
             self.event(bot_id, "disconnected", "Telegram bilan aloqa uzildi")
             return "disconnected"
@@ -140,7 +176,12 @@ class Listeners:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            CURRENT_DELAY.pop(bot_id, None)
+            self.controls.pop(bot_id, None)
             self.clients.pop(bot_id, None)
+            # A cancelled producer may already have started a transaction. Drain
+            # it before reconnecting so the next pull observes the committed cursor.
+            await asyncio.gather(*(writer.close() for writer in writers))
             try:
                 if client is not None:
                     await client.disconnect()
@@ -169,3 +210,5 @@ class Listeners:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.live_writes.close()
+        self.background_writes.close()

@@ -1,4 +1,40 @@
-from listeners import Listeners
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from telethon import errors
+
+import listeners as listeners_module
+from history_restore import request_messages
+from listeners import Listeners, RelayClient
+
+
+async def test_only_history_surfaces_short_flood_waits(monkeypatch):
+    # Exercise Telethon's real RPC/retry path without opening a connection.
+    client = RelayClient(None, 1, "hash", receive_updates=False, flood_sleep_threshold=60)
+    started = asyncio.Event()
+    response = asyncio.get_running_loop().create_future()
+
+    def send(request, ordered=False):
+        assert client.flood_sleep_threshold == 0
+        started.set()
+        return response
+
+    monkeypatch.setattr(client._sender, "send", send)
+    task = asyncio.create_task(request_messages(client, [1]))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        # Concurrent live requests retain the original auto-sleep policy.
+        assert client.flood_sleep_threshold == 60
+        response.set_exception(errors.FloodWaitError(request=None, capture=30))
+        with pytest.raises(errors.FloodWaitError) as raised:
+            await asyncio.wait_for(task, 2)
+        assert raised.value.seconds == 30
+        assert client.flood_sleep_threshold == 60
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.disconnect()
 
 
 async def test_client_is_pull_only(store):
