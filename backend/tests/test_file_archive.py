@@ -107,6 +107,8 @@ async def test_outgoing_attachments_and_other_bots_stay_out_of_queue(store, arch
     assert not archive.next_file(store, "b", True)
     store.write("UPDATE messages SET direction='in'")
     assert not archive.next_file(store, "other", True)
+    store.write("UPDATE messages SET received_at=NULL")
+    assert archive.next_file(store, "b", False) and not archive.next_file(store, "b", True)
 
 
 async def test_large_incoming_document_can_download_while_history_slot_is_busy(store, archive):

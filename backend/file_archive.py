@@ -97,11 +97,12 @@ class FileArchive:
                     pass
 
     def next_file(self, store, bot_id, recent):
-        comparison = ">=" if recent else "<"
+        cutoff = "datetime('now','-1 day')"
+        age = f"received_at >= {cutoff}" if recent else f"(received_at < {cutoff} OR received_at IS NULL)"
         return store.one(f"""SELECT id, bot_id, user_id, message_id, media_type, media_json FROM messages
             WHERE bot_id=? AND direction='in' AND (chat_id=user_id OR chat_id IS NULL)
               AND media_type IN {FILE_TYPES_SQL} AND archive_mime IS NULL AND archive_retry_at IS NOT NULL
-              AND archive_retry_at<=? AND received_at {comparison} datetime('now','-1 day')
+              AND archive_retry_at<=? AND {age}
             ORDER BY received_at DESC, id DESC LIMIT 1""", bot_id, time.time())
 
     async def transfer(self, client, control, row, floor):
