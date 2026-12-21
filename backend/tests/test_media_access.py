@@ -110,7 +110,8 @@ async def test_preview_batch_maps_ids_and_shares_one_request(panel):
     results = await asyncio.gather(*(app.media_file("b", i) for i in (1, 2, 1, 3)), return_exceptions=True)
     assert [r.headers["content-type"] for r in results[:3]] == ["image/jpeg", "video/mp4", "image/jpeg"]
     assert isinstance(results[3], HTTPException) and results[3].status_code == 404
-    assert [[item.id for item in r.id] for r in client.requests] == [[1, 2, 3]]
+    # Concurrent requests can finish the local archive lookup in any order.
+    assert [sorted(item.id for item in r.id) for r in client.requests] == [[1, 2, 3]]
 
 
 async def test_expired_reference_refreshes_once_and_keeps_size_limit(panel):

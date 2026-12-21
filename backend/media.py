@@ -1,8 +1,8 @@
 """Turn any Telegram message's media (or service action) into a small, plain dict.
 
 The panel renders from this, so it holds what a person needs to see: a contact's
-phone, a poll's answers and votes, a file's name and size. File bytes are never
-stored; `has_file` marks media the panel can fetch on demand.
+phone, a poll's answers and votes, a file's name and size. Incoming file bytes
+are archived separately on disk. `has_file` marks downloadable media.
 """
 from telethon.tl import types
 
@@ -68,6 +68,14 @@ def _document(media):
     return {"type": "document", **info}
 
 
+def file_details(media):
+    if isinstance(media, types.MessageMediaPhoto):
+        return _photo(media)
+    if isinstance(media, types.MessageMediaDocument):
+        return _document(media)
+    return None
+
+
 def _poll(media):
     poll, results = media.poll, media.results
     votes = {r.option: r.voters for r in (getattr(results, "results", None) or [])}
@@ -101,10 +109,8 @@ def describe(message):
         return _poll(media)
     if isinstance(media, types.MessageMediaDice):
         return {"type": "dice", "emoticon": media.emoticon, "value": media.value}
-    if isinstance(media, types.MessageMediaPhoto):
-        return _photo(media)
-    if isinstance(media, types.MessageMediaDocument):
-        return _document(media)
+    if isinstance(media, (types.MessageMediaPhoto, types.MessageMediaDocument)):
+        return file_details(media)
     if isinstance(media, types.MessageMediaWebPage):
         page = media.webpage
         if isinstance(page, types.WebPage):

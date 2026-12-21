@@ -16,7 +16,7 @@ import psycopg
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from telethon import errors, types
 from telethon.errors import RPCError
@@ -29,6 +29,7 @@ from history_control import Deferred, FLOODS
 import outbox
 import views
 from listeners import Listeners
+from file_archive import archive_path, archive_root, safe_mime
 from media import FILE_TYPES_SQL, describe
 from store import Store
 
@@ -403,6 +404,24 @@ def media_errors():
 
 @api.get("/bots/{bot_id}/media/{message_id}")
 async def media_file(bot_id: str, message_id: int, thumb: bool = False, userId: str | None = None):
+    def archived():
+        row = app.state.store.one("""SELECT id, bot_id, user_id, message_id, media_type, archive_mime
+            FROM messages WHERE bot_id=? AND message_id=? AND (? IS NULL OR user_id=?)
+              AND (chat_id=user_id OR chat_id IS NULL) AND direction='in' AND archive_mime IS NOT NULL
+            LIMIT 1""", bot_id, str(message_id), userId, userId)
+        if row and (not thumb or row["media_type"] == "MessageMediaPhoto"):
+            path = archive_path(archive_root(), row)
+            if path.is_file():
+                return FileResponse(path, media_type=safe_mime(row["archive_mime"]), headers={
+                    "Cache-Control": "private, max-age=86400", "Vary": "Authorization", "X-Media-Source": "archive",
+                    "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "sandbox"})
+            app.state.store.write("UPDATE messages SET archive_mime=NULL, archive_retry_at=0 WHERE id=?", row["id"])
+        return None
+
+    local = await asyncio.to_thread(archived)
+    if local is not None:
+        return local
     client, control = media_connection(bot_id)
     refs = control.media
     with media_errors():

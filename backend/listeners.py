@@ -5,6 +5,7 @@ import os
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
+from file_archive import FileArchive
 from history_control import HistoryControl
 from history_restore import history_rpc, restore, status as history_status
 from media_backfill import backfill_media
@@ -45,6 +46,7 @@ class Listeners:
         self.adaptive_ids = {key.strip() for key in os.getenv("HISTORY_ADAPTIVE_BOT_IDS", "").split(",")
                              if key.strip()}
         self.controls = {}
+        self.file_archive = FileArchive()
         self.client_factory = client_factory
         self.live_writes = WriterPool(store, "live")
         self.background_writes = WriterPool(store, "history", max_batch=1)
@@ -161,6 +163,10 @@ class Listeners:
                 asyncio.create_task(backfill_media(client, self.store, background, bot_id, control=control), name="media"),
                 asyncio.create_task(run_outbox(client, self.store, live, bot_id, wakeup), name="outbox"),
             ]
+            for recent in (True, False):
+                workers.append(asyncio.create_task(
+                    self.file_archive.run(client, self.store, bot_id, control, recent),
+                    name="incoming-files" if recent else "historical-files"))
             self.event(bot_id, "connected", "pull-only: receive_updates o‘chiq, faqat getDifference")
             disconnected = asyncio.ensure_future(client.disconnected)
             workers.append(disconnected)

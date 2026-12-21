@@ -51,6 +51,32 @@ def pg_store(pg_url):
         yield store
 
 
+async def test_incoming_file_archived_from_a_postgres_live_poll(pg_store, tmp_path, monkeypatch):
+    from file_archive import FileArchive, archive_path
+    from history_control import HistoryControl
+    from tests.test_file_archive import Telegram
+    from tests.test_media_access import file_message
+
+    monkeypatch.setenv("RELAY_MEDIA_DIR", str(tmp_path / "files"))
+    attachment = file_message(81, "application/zip", size=4)
+    attachment.date = datetime.now(timezone.utc)
+    control = HistoryControl()
+    writer = Writer(pg_store.open_writer())
+    task = asyncio.create_task(writer.run())
+    try:
+        await pull_once(FakeClient([state(10), diff([attachment], pts=11)]), pg_store, writer, "b", control=control)
+        archive = FileArchive()
+        await archive.step(Telegram(attachment), pg_store, "b", control, True)
+        row = pg_store.one("SELECT * FROM messages")
+        assert row["archive_mime"] == "application/zip"
+        assert archive_path(archive.root, row).read_bytes() == b"abcd"
+        assert pg_store.one("SELECT pts FROM cursors")[0] == 11
+    finally:
+        await writer.close()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def test_manual_archive_stats_and_file_filters_on_postgres(pg_url, monkeypatch):
     import app
     monkeypatch.setenv("DATABASE_URL", pg_url)

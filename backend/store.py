@@ -281,6 +281,8 @@ class Store:
             self.add_column("messages", "collected_at", "TEXT")
             self.add_column("messages", "media_json", "TEXT")
             self.add_column("messages", "media_loaded_at", "TEXT")
+            self.add_column("messages", "archive_mime", "TEXT")
+            self.add_column("messages", "archive_retry_at", "DOUBLE PRECISION DEFAULT 0")
             self.add_column("users", "blocked_at", "TEXT")
             self.add_column("outbox", "random_id", "INTEGER")
             self.add_column("conversation_state", "resolved_message_id", "TEXT")
@@ -445,6 +447,8 @@ class Store:
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS collected_at TIMESTAMPTZ",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_json TEXT",
             "ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_loaded_at TIMESTAMPTZ",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS archive_mime TEXT",
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS archive_retry_at DOUBLE PRECISION DEFAULT 0",
             "ALTER TABLE updates ADD COLUMN IF NOT EXISTS payload_json TEXT",
             "ALTER TABLE updates ADD COLUMN IF NOT EXISTS payload_hash TEXT",
         ):
@@ -491,6 +495,10 @@ class Store:
                            ON messages(bot_id, message_id)""")
 
     def _additional_indexes(self):
+        self.db.execute(f"""CREATE INDEX IF NOT EXISTS incoming_file_queue
+                            ON messages(bot_id, received_at DESC, id DESC)
+                            WHERE direction='in' AND media_type IN {FILE_TYPES_SQL}
+                              AND archive_mime IS NULL AND archive_retry_at IS NOT NULL""")
         self.db.execute(f"""CREATE INDEX IF NOT EXISTS messages_media_library ON messages(id DESC)
                             WHERE media_type IN {FILE_TYPES_SQL}""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS pending_media ON messages(bot_id, id DESC)

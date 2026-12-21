@@ -16,7 +16,8 @@ faqat *tortib oladi* va hech narsani “yeb qo‘ymaydi”.
   bir tranzaksiyada saqlanadi.
 - Telegram qaytarib bera olmagan oraliqlar (`DifferenceTooLong`) `gaps` jadvaliga yoziladi va panelda ko‘rinadi.
 - Barcha xabar turlari (rasm, video, ovoz, stiker, fayl, kontakt, joylashuv, so‘rovnoma, xizmat
-  xabarlari…) tafsilotlari bilan saqlanadi. Fayllarning o‘zi saqlanmaydi — panel ularni kerak bo‘lganda Telegram’dan oladi.
+  xabarlari…) tafsilotlari bilan saqlanadi. Shaxsiy suhbatlarda foydalanuvchilar yuborgan foto
+  va barcha formatdagi fayllar fonda server diskiga ko‘chadi. Panel saqlangan nusxani shu diskdan ochadi.
 
 Batafsil: [`docs/2026-12-15-relay-dizayn.md`](docs/2026-12-15-relay-dizayn.md).
 
@@ -121,6 +122,12 @@ npm install
   (bot tokenlari va sessiyalar shu kalit bilan AES-256-GCM’da shifrlanadi; yo‘qotsangiz bazani ochib bo‘lmaydi)
 - `ADMIN_API_KEY` — panelga kirish kaliti, uzun tasodifiy qator
 - `DATABASE_URL` — PostgreSQL manzili (`.env.example` dagi lokal Docker bazasi sozlamasi)
+- `RELAY_MEDIA_DIR` — fayllar uchun doimiy katalog. Standart manzil `~/.local/share/relay/media`.
+  Zaxira olayotganda yoki serverni almashtirganda ushbu katalogni baza bilan birga ko‘chiring.
+- `RELAY_MEDIA_MIN_FREE_GIB` — diskda qoldiriladigan bo‘sh joy, standart qiymat 3 GiB.
+  Oxirgi 24 soatdagi fayllar uchun alohida yuklash navbati bor. Eski fayllar yana 2 GiB zaxira
+  qoldiradi. Joy bo‘shatilganda yuklash avtomatik davom etadi. Telegram o‘chirgan va o‘z-o‘zidan
+  yo‘qoladigan biriktirmalar o‘tkazib yuboriladi.
 
 Oldingi `backend/.env` faylida `DB_FILE` bo‘lsa, PostgreSQL’ga o‘tishda uni olib tashlab,
 `DATABASE_URL` qatorini kiriting.
